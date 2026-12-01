@@ -68,65 +68,108 @@ function createWebhookApp() {
     return res.sendStatus(403);
   });
 
-  // 2. Meta Incoming Message Event Webhook
+  // 2. Meta Incoming Message & Status Event Webhook
   app.post('/webhook', (req, res) => {
     // Immediately return 200 OK to satisfy Meta webhook retry SLA
     res.sendStatus(200);
 
-    try {
-      const entry = req.body?.entry?.[0];
-      const change = entry?.changes?.[0]?.value;
-      const message = change?.messages?.[0];
-
-      // If event is not an incoming user message, ignore
-      if (!message) return;
-
-      // Security Guard: Verify sender phone against config.whatsapp.recipientPhone
-      const senderDigits = (message.from || '').replace(/\D/g, '');
-      const allowedDigits = (config.whatsapp.recipientPhone || '').replace(/\D/g, '');
-
-      if (!allowedDigits || senderDigits !== allowedDigits) {
-        console.warn(
-          `[WhatsApp Webhook Security] Blocked unauthorized message from ${message.from} (Expected: ${config.whatsapp.recipientPhone})`
-        );
-        return;
-      }
-
-      // Channel A: Handle Document Uploads (PDF/DOCX)
-      if (message.type === 'document') {
-        const docName = message.document?.filename || 'document';
-        console.log(`[WhatsApp Webhook] Incoming document from student (${message.from}): "${docName}"`);
-        handleIncomingDocument(message).catch((err) => {
-          console.error(`[WhatsApp Document Error]: ${err.message}`);
-          notifier.sendWhatsAppMessage({
-            textMessage: `⚠️ *Document Upload Error:* ${err.message}`,
-          });
-        });
-        return;
-      }
-
-      // Only text messages trigger commands beyond this point
-      if (message.type !== 'text') {
-        console.log(`[WhatsApp Webhook] Received unsupported message type (${message.type}). Ignoring.`);
-        return;
-      }
-
-      const rawCommand = (message.text?.body || '').trim();
-      console.log(`[WhatsApp Webhook] Command received from student (${message.from}): "${rawCommand}"`);
-
-      // Execute command asynchronously
-      handleWhatsAppCommand(rawCommand).catch((err) => {
-        console.error(`[WhatsApp Webhook Command Error]: ${err.message}`);
-        notifier.sendWhatsAppMessage({
-          textMessage: `⚠️ *Command Error:* ${err.message}`,
-        });
-      });
-    } catch (err) {
+    handleWebhookPayload(req.body).catch((err) => {
       console.error('[WhatsApp Webhook Error]:', err.message);
-    }
+    });
   });
 
   return app;
+}
+
+/**
+ * Processes Meta WhatsApp Cloud API webhook payloads:
+ * - Logs asynchronous delivery status failures (e.g. Error 131047)
+ * - Records inbound student timestamp (24h window tracking)
+ * - Executes inbound commands/documents and flushes any queued WhatsApp alerts afterward
+ */
+async function handleWebhookPayload(body) {
+  const entries = Array.isArray(body?.entry) ? body.entry : [];
+
+  for (const entry of entries) {
+    const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+    for (const change of changes) {
+      const value = change?.value;
+      if (!value) continue;
+
+      // 1. Inspect asynchronous Meta delivery status callbacks
+      const statuses = Array.isArray(value.statuses) ? value.statuses : [];
+      for (const st of statuses) {
+        if (st && st.status === 'failed') {
+          const errors = Array.isArray(st.errors) && st.errors.length > 0 ? st.errors : [{}];
+          for (const errObj of errors) {
+            const id = st.id || 'unknown';
+            const code = errObj.code !== undefined ? errObj.code : 'unknown';
+            const reason =
+              errObj.title || errObj.message || errObj.error_data?.details || 'Unknown delivery error';
+            console.error(`[WhatsApp Delivery Failed] ID: ${id} | Code: ${code} | Reason: ${reason}`);
+          }
+        }
+      }
+
+      // 2. Inspect incoming user messages
+      const messages = Array.isArray(value.messages) ? value.messages : [];
+      for (const message of messages) {
+        if (!message) continue;
+
+        // Security Guard: Verify sender phone against config.whatsapp.recipientPhone
+        const senderDigits = (message.from || '').replace(/\D/g, '');
+        const allowedDigits = (config.whatsapp.recipientPhone || '').replace(/\D/g, '');
+
+        if (!allowedDigits || senderDigits !== allowedDigits) {
+          console.warn(
+            `[WhatsApp Webhook Security] Blocked unauthorized message from ${message.from} (Expected: ${config.whatsapp.recipientPhone})`
+          );
+          continue;
+        }
+
+        // Record inbound timestamp to open the 24-hour WhatsApp service window
+        await db.setLastWhatsAppInboundAt(new Date().toISOString());
+
+        // Channel A: Handle Document Uploads (PDF/DOCX)
+        if (message.type === 'document') {
+          const docName = message.document?.filename || 'document';
+          console.log(`[WhatsApp Webhook] Incoming document from student (${message.from}): "${docName}"`);
+          try {
+            await handleIncomingDocument(message);
+          } catch (err) {
+            console.error(`[WhatsApp Document Error]: ${err.message}`);
+            await notifier.sendWhatsAppMessage({
+              textMessage: `⚠️ *Document Upload Error:* ${err.message}`,
+            });
+          }
+          await notifier.flushQueuedWhatsAppAlerts();
+          continue;
+        }
+
+        // Unsupported non-text message types still open the 24h window and can flush queued alerts
+        if (message.type !== 'text') {
+          console.log(`[WhatsApp Webhook] Received unsupported message type (${message.type}). Ignoring.`);
+          await notifier.flushQueuedWhatsAppAlerts();
+          continue;
+        }
+
+        const rawCommand = (message.text?.body || '').trim();
+        console.log(`[WhatsApp Webhook] Command received from student (${message.from}): "${rawCommand}"`);
+
+        try {
+          await handleWhatsAppCommand(rawCommand);
+        } catch (err) {
+          console.error(`[WhatsApp Webhook Command Error]: ${err.message}`);
+          await notifier.sendWhatsAppMessage({
+            textMessage: `⚠️ *Command Error:* ${err.message}`,
+          });
+        }
+
+        // Flush any alerts queued while the 24h window was closed right after replying
+        await notifier.flushQueuedWhatsAppAlerts();
+      }
+    }
+  }
 }
 
 /**
@@ -543,4 +586,5 @@ module.exports = {
   startWhatsAppWebhookServer,
   stopWhatsAppWebhookServer,
   handleWhatsAppCommand,
+  handleWebhookPayload,
 };

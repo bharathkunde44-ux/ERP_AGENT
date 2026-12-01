@@ -12,12 +12,58 @@ const db = require('../db/database');
 const scanner = require('../scanner/folderScanner');
 const notifier = require('../notifications/notifier');
 const erp = require('../browser/erpAutomation');
+const telegramBot = require('../services/telegramBot');
 const {
   SUBJECT_ALIASES,
   normalizeSubjectCodes,
   extractSubjectCodes,
   hasNumberConflict,
 } = require('./assignmentMatcher');
+
+/**
+ * Helper: Sends a concise cycle summary to Telegram when actionable items occurred
+ */
+async function sendTelegramCycleSummary({ pendingCount, executedActions = [], assistantSummary = '' }) {
+  if (!Array.isArray(executedActions) || executedActions.length === 0) {
+    return { skipped: true };
+  }
+
+  const lines = [
+    `🤖 *Sidus Agent Cycle Summary*`,
+    `• Active Deadlines: *${pendingCount}*`,
+    `• Actions Executed: *${executedActions.length}*`,
+  ];
+
+  const actionBullets = executedActions
+    .slice(0, 6)
+    .map((a) => {
+      if (a.action === 'SUBMISSION' || a.action === 'AUTO_SUBMIT') {
+        return `  ✅ Submitted: \`${a.assignmentId}\``;
+      }
+      if (a.action === 'NOTIFICATION' || a.action === 'MISSING_FILE_WARNING') {
+        return `  🚨 Alerted: \`${a.assignmentId}\``;
+      }
+      if (a.action === 'ONLINE_DEADLINE_ALERTS' || a.action === 'ONLINE_REMINDER_SENT') {
+        return `  ⏰ Online Deadlines Reminded (${a.count || 1})`;
+      }
+      return `  • ${a.action}`;
+    });
+
+  if (actionBullets.length > 0) {
+    lines.push(actionBullets.join('\n'));
+  }
+
+  if (assistantSummary) {
+    lines.push(`\n${assistantSummary.trim().slice(0, 600)}`);
+  }
+
+  try {
+    return await telegramBot.sendTelegramMessage(lines.join('\n'));
+  } catch (err) {
+    console.warn('[Orchestrator] Telegram cycle summary notice:', err.message);
+    return { success: false, error: err.message };
+  }
+}
 
 /**
  * Helper: Sends Gmail + WhatsApp reminders for urgent browser-only tasks (Quizzes / Reflective Journals due <= 24h)
@@ -277,14 +323,16 @@ async function runHeuristicDecisionEngine({ deadlines, localFiles, dryRun = fals
       }
     } else {
       console.log(`  => No matching file with required assignment number in folder.`);
+      let warningSent = false;
       if (hoursUntilDue <= 48 && warningsSentCount < 3) {
         console.log(`  => ACTION: Urgent FILE UPLOAD due in ${hoursUntilDue.toFixed(1)}h! Sending missing file warning.`);
         await notifier.notifyMissingFileWarning(asgt);
         warningsSentCount++;
+        warningSent = true;
       }
       results.push({
         assignmentId: asgt.assignment_id,
-        action: 'MISSING_FILE',
+        action: warningSent ? 'MISSING_FILE_WARNING' : 'MISSING_FILE',
         file: null,
         score: highestScore,
       });
@@ -367,7 +415,17 @@ async function runAgentCycle(options = {}) {
       localFiles,
       dryRun,
     });
-    return { status: 'COMPLETED', engine: 'HEURISTIC', results };
+    const heuristicActions = results.filter(
+      (r) =>
+        r.action === 'AUTO_SUBMIT' ||
+        r.action === 'MISSING_FILE_WARNING' ||
+        r.action === 'ONLINE_REMINDER_SENT'
+    );
+    await sendTelegramCycleSummary({
+      pendingCount: pendingDeadlines.length,
+      executedActions: heuristicActions,
+    });
+    return { status: 'COMPLETED', engine: 'HEURISTIC', results, executedActions: heuristicActions };
   }
 
   // 5. Single-Turn Ultra-Compact Groq Brain
@@ -468,6 +526,12 @@ RULES:
     if (assistantMessage.content) {
       console.log(`\n[Groq LLM Summary]:\n${assistantMessage.content}`);
     }
+
+    await sendTelegramCycleSummary({
+      pendingCount: pendingDeadlines.length,
+      executedActions,
+      assistantSummary: assistantMessage.content || '',
+    });
   } catch (err) {
     console.error(`[Groq LLM Error] API request failed: ${err.message}`);
     console.log('[Agent Brain] Falling back to strict number-aware heuristic engine...');
@@ -476,7 +540,17 @@ RULES:
       localFiles,
       dryRun,
     });
-    return { status: 'COMPLETED_WITH_FALLBACK', results };
+    const fallbackActions = results.filter(
+      (r) =>
+        r.action === 'AUTO_SUBMIT' ||
+        r.action === 'MISSING_FILE_WARNING' ||
+        r.action === 'ONLINE_REMINDER_SENT'
+    );
+    await sendTelegramCycleSummary({
+      pendingCount: pendingDeadlines.length,
+      executedActions: fallbackActions,
+    });
+    return { status: 'COMPLETED_WITH_FALLBACK', results, executedActions: fallbackActions };
   }
 
   console.log('\n' + '='.repeat(60));
@@ -494,4 +568,5 @@ RULES:
 module.exports = {
   runAgentCycle,
   runHeuristicDecisionEngine,
+  sendTelegramCycleSummary,
 };

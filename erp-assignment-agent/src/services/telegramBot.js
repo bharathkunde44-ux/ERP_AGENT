@@ -34,26 +34,43 @@ function isAuthorizedUser(msgOrQuery) {
 }
 
 /**
+ * Returns or lazily creates a non-polling outbound Telegram client when env vars are set
+ */
+function getOrCreateOutboundBot() {
+  const token = (process.env.TELEGRAM_BOT_TOKEN || config.telegram?.botToken || '').trim();
+  const chatId = (process.env.TELEGRAM_CHAT_ID || config.telegram?.chatId || '').trim();
+
+  if (!token || !chatId) {
+    return { bot: null, chatId: '' };
+  }
+
+  if (!botInstance) {
+    botInstance = new TelegramBot(token, { polling: false });
+  }
+
+  return { bot: botInstance, chatId };
+}
+
+/**
  * Safely sends a text message to the owner's Telegram chat.
  * Falls back to plain text if Markdown parsing fails.
  */
 async function sendTelegramMessage(text, options = {}) {
-  const token = (process.env.TELEGRAM_BOT_TOKEN || config.telegram?.botToken || '').trim();
-  const chatId = (process.env.TELEGRAM_CHAT_ID || config.telegram?.chatId || '').trim();
+  const { bot, chatId } = getOrCreateOutboundBot();
 
-  if (!botInstance || !token || !chatId) {
+  if (!bot || !chatId) {
     return { success: false, skipped: true };
   }
 
   try {
-    const msg = await botInstance.sendMessage(chatId, text, { parse_mode: 'Markdown', ...options });
+    const msg = await bot.sendMessage(chatId, text, { parse_mode: 'Markdown', ...options });
     return { success: true, messageId: msg.message_id };
   } catch (err) {
     // If Markdown parsing fails due to unescaped special characters, fall back to plain text
     try {
       const fallbackOptions = { ...options };
       delete fallbackOptions.parse_mode;
-      const msg = await botInstance.sendMessage(chatId, text, fallbackOptions);
+      const msg = await bot.sendMessage(chatId, text, fallbackOptions);
       return { success: true, messageId: msg.message_id };
     } catch (fallbackErr) {
       console.error(`[Telegram Error] Failed to send message: ${fallbackErr.message}`);
@@ -67,10 +84,9 @@ async function sendTelegramMessage(text, options = {}) {
  * Falls back to sending without parse_mode if Markdown parsing in caption fails.
  */
 async function sendTelegramDocument(filePath, filename, caption = '', options = {}) {
-  const token = (process.env.TELEGRAM_BOT_TOKEN || config.telegram?.botToken || '').trim();
-  const chatId = (process.env.TELEGRAM_CHAT_ID || config.telegram?.chatId || '').trim();
+  const { bot, chatId } = getOrCreateOutboundBot();
 
-  if (!botInstance || !token || !chatId) {
+  if (!bot || !chatId) {
     return { success: false, skipped: true };
   }
 
@@ -83,7 +99,7 @@ async function sendTelegramDocument(filePath, filename, caption = '', options = 
 
   try {
     const fileStream = fs.createReadStream(filePath);
-    const msg = await botInstance.sendDocument(
+    const msg = await bot.sendDocument(
       chatId,
       fileStream,
       {
@@ -103,7 +119,7 @@ async function sendTelegramDocument(filePath, filename, caption = '', options = 
       const fileStream = fs.createReadStream(filePath);
       const fallbackOptions = { ...options };
       delete fallbackOptions.parse_mode;
-      const msg = await botInstance.sendDocument(
+      const msg = await bot.sendDocument(
         chatId,
         fileStream,
         {

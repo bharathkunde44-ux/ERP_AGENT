@@ -10,6 +10,7 @@ const path = require('path');
 const { config } = require('../config/env');
 const notifier = require('../notifications/notifier');
 const orchestrator = require('../agent/orchestrator');
+const telegramBot = require('../services/telegramBot');
 
 let fsWatcherInstance = null;
 let debounceTimer = null;
@@ -28,14 +29,21 @@ async function processDetectedFiles() {
   console.log(`\n[Folder Watcher] Debounce elapsed. Processing ${fileList.length} new/updated file(s):`);
   fileList.forEach((f) => console.log(`  • ${f}`));
 
-  // Send WhatsApp notification
+  // Send WhatsApp & Telegram notifications
+  const filenamesStr = fileList.map((f) => `\`${f}\``).join(', ');
+  const detectedMsg = `📂 *New Assignment File Detected!*\n\n${filenamesStr}\n\nTriggering automated Sidus deadline matching & submission check now...`;
   try {
-    const filenamesStr = fileList.map((f) => `\`${f}\``).join(', ');
     await notifier.sendWhatsAppMessage({
-      textMessage: `📂 *New Assignment File Detected!*\n\n${filenamesStr}\n\nTriggering automated Sidus deadline matching & submission check now...`,
+      textMessage: detectedMsg,
+      alertType: 'FOLDER_WATCHER_DETECTED',
     });
   } catch (err) {
     console.error('[Folder Watcher] Failed to send WhatsApp heads-up:', err.message);
+  }
+  try {
+    await telegramBot.sendTelegramMessage(detectedMsg);
+  } catch (err) {
+    console.error('[Folder Watcher] Failed to send Telegram heads-up:', err.message);
   }
 
   // Trigger autonomous agent cycle

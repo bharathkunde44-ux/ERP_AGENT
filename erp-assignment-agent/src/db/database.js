@@ -124,6 +124,30 @@ async function initDb(customDbPath = null) {
     );
   `);
 
+  // Table: Persistent key-value runtime state (e.g., last_whatsapp_inbound_at)
+  await dbInstance.exec(`
+    CREATE TABLE IF NOT EXISTS system_state (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+
+  // Table: Queued WhatsApp alerts held while the 24-hour customer service window is closed
+  await dbInstance.exec(`
+    CREATE TABLE IF NOT EXISTS queued_whatsapp_alerts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      assignment_id TEXT,
+      alert_type TEXT,
+      message TEXT NOT NULL,
+      file_path TEXT,
+      filename TEXT,
+      status TEXT DEFAULT 'PENDING',
+      created_at TEXT NOT NULL,
+      sent_at TEXT
+    );
+  `);
+
   return dbInstance;
 }
 
@@ -382,6 +406,100 @@ async function markDriveFileProcessed(driveFileId, fileName) {
 }
 
 /**
+ * Stores the ISO timestamp of the latest authorized inbound WhatsApp message
+ */
+async function setLastWhatsAppInboundAt(isoTimestamp = null) {
+  const db = await initDb();
+  const value = isoTimestamp || new Date().toISOString();
+  const now = new Date().toISOString();
+
+  await db.run(
+    `INSERT INTO system_state (key, value, updated_at)
+     VALUES ('last_whatsapp_inbound_at', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET
+       value = excluded.value,
+       updated_at = excluded.updated_at`,
+    [value, now]
+  );
+
+  return value;
+}
+
+/**
+ * Retrieves the ISO timestamp of the latest authorized inbound WhatsApp message
+ */
+async function getLastWhatsAppInboundAt() {
+  const db = await initDb();
+  const row = await db.get(
+    "SELECT value FROM system_state WHERE key = 'last_whatsapp_inbound_at'"
+  );
+  return row ? row.value : null;
+}
+
+/**
+ * Queues a WhatsApp notification while the 24-hour Meta service window is closed.
+ * Deduplicates active PENDING alerts for the same assignment & alert_type or exact message.
+ */
+async function queueWhatsAppAlert({
+  assignmentId = null,
+  alertType = null,
+  message = '',
+  filePath = null,
+  filename = null,
+}) {
+  const db = await initDb();
+  const now = new Date().toISOString();
+
+  let existing = null;
+  if (assignmentId && alertType) {
+    existing = await db.get(
+      "SELECT id FROM queued_whatsapp_alerts WHERE status = 'PENDING' AND assignment_id = ? AND alert_type = ?",
+      [assignmentId, alertType]
+    );
+  } else {
+    existing = await db.get(
+      "SELECT id FROM queued_whatsapp_alerts WHERE status = 'PENDING' AND message = ? AND COALESCE(file_path, '') = ?",
+      [message, filePath || '']
+    );
+  }
+
+  if (existing) {
+    await db.run(
+      'UPDATE queued_whatsapp_alerts SET message = ?, file_path = ?, filename = ?, created_at = ? WHERE id = ?',
+      [message, filePath, filename, now, existing.id]
+    );
+    return existing.id;
+  }
+
+  const result = await db.run(
+    `INSERT INTO queued_whatsapp_alerts (assignment_id, alert_type, message, file_path, filename, status, created_at)
+     VALUES (?, ?, ?, ?, ?, 'PENDING', ?)`,
+    [assignmentId, alertType, message, filePath, filename, now]
+  );
+  return result.lastID;
+}
+
+/**
+ * Returns all PENDING queued WhatsApp alerts in chronological FIFO order
+ */
+async function getPendingQueuedWhatsAppAlerts() {
+  const db = await initDb();
+  return db.all("SELECT * FROM queued_whatsapp_alerts WHERE status = 'PENDING' ORDER BY id ASC");
+}
+
+/**
+ * Marks a queued WhatsApp alert as SENT
+ */
+async function markQueuedWhatsAppAlertSent(id) {
+  const db = await initDb();
+  const now = new Date().toISOString();
+  await db.run(
+    "UPDATE queued_whatsapp_alerts SET status = 'SENT', sent_at = ? WHERE id = ? AND status = 'PENDING'",
+    [now, id]
+  );
+}
+
+/**
  * Closes the database connection
  */
 async function closeDb() {
@@ -410,6 +528,11 @@ module.exports = {
   resolvePendingApproval,
   isDriveFileProcessed,
   markDriveFileProcessed,
+  setLastWhatsAppInboundAt,
+  getLastWhatsAppInboundAt,
+  queueWhatsAppAlert,
+  getPendingQueuedWhatsAppAlerts,
+  markQueuedWhatsAppAlertSent,
   closeDb,
 };
 

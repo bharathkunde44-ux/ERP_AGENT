@@ -158,10 +158,46 @@ async function sendEmail({ subject, htmlContent, textContent, attachments = [] }
   }
 }
 
+const WHATSAPP_WINDOW_MS = 24 * 60 * 60 * 1000;
+let isFlushingWhatsAppQueue = false;
+
 /**
- * Sends a WhatsApp alert via Meta Cloud API
+ * Checks whether the 24-hour WhatsApp customer service window is currently open
  */
-async function sendWhatsAppMessage({ textMessage }) {
+async function isWhatsAppWindowOpen(nowMs = Date.now()) {
+  const lastInboundIso = await db.getLastWhatsAppInboundAt();
+  if (!lastInboundIso) {
+    return false;
+  }
+  const lastInboundMs = new Date(lastInboundIso).getTime();
+  if (Number.isNaN(lastInboundMs)) {
+    return false;
+  }
+  return nowMs - lastInboundMs < WHATSAPP_WINDOW_MS;
+}
+
+/**
+ * Sends a WhatsApp alert via Meta Cloud API (enforces 24h service window and queues when closed)
+ */
+async function sendWhatsAppMessage({
+  textMessage,
+  assignmentId = null,
+  alertType = null,
+  bypassWindowCheck = false,
+}) {
+  if (!bypassWindowCheck) {
+    const windowOpen = await isWhatsAppWindowOpen();
+    if (!windowOpen) {
+      await db.queueWhatsAppAlert({
+        assignmentId,
+        alertType,
+        message: textMessage,
+      });
+      console.log('[WhatsApp] 24h window closed; alert queued for next inbound message');
+      return { success: false, queued: true };
+    }
+  }
+
   if (
     !config.whatsapp.apiToken ||
     !config.whatsapp.phoneNumberId ||
@@ -198,7 +234,17 @@ async function sendWhatsAppMessage({ textMessage }) {
     console.log(`[WhatsApp Sent] ID: ${response.data.messages?.[0]?.id || 'OK'}`);
     return { success: true, data: response.data };
   } catch (error) {
+    const errCode = error.response?.data?.error?.code;
     const errMsg = error.response?.data?.error?.message || error.message;
+    if (errCode === 131047) {
+      await db.queueWhatsAppAlert({
+        assignmentId,
+        alertType,
+        message: textMessage,
+      });
+      console.warn('[WhatsApp] 24h window closed; alert queued for next inbound message (Error 131047)');
+      return { success: false, queued: true, errorCode: 131047, error: errMsg };
+    }
     console.error(`[WhatsApp Failed] Meta API Error: ${errMsg}`);
     return { success: false, error: errMsg };
   }
@@ -207,7 +253,29 @@ async function sendWhatsAppMessage({ textMessage }) {
 /**
  * Sends a document file via Meta WhatsApp Cloud API
  */
-async function sendWhatsAppDocument({ filePath, filename, caption = '' }) {
+async function sendWhatsAppDocument({
+  filePath,
+  filename,
+  caption = '',
+  assignmentId = null,
+  alertType = null,
+  bypassWindowCheck = false,
+}) {
+  if (!bypassWindowCheck) {
+    const windowOpen = await isWhatsAppWindowOpen();
+    if (!windowOpen) {
+      await db.queueWhatsAppAlert({
+        assignmentId,
+        alertType: alertType || 'DOCUMENT_ATTACHMENT',
+        message: caption || `Document ready: ${filename || path.basename(filePath)}`,
+        filePath,
+        filename: filename || path.basename(filePath),
+      });
+      console.log('[WhatsApp] 24h window closed; alert queued for next inbound message');
+      return { success: false, queued: true };
+    }
+  }
+
   if (
     !config.whatsapp.apiToken ||
     !config.whatsapp.phoneNumberId ||
@@ -277,9 +345,87 @@ async function sendWhatsAppDocument({ filePath, filename, caption = '' }) {
     console.log(`[WhatsApp Document Sent] Message ID: ${msgRes.data.messages?.[0]?.id || 'OK'}`);
     return { success: true, messageId: msgRes.data.messages?.[0]?.id };
   } catch (error) {
+    const errCode = error.response?.data?.error?.code;
     const errMsg = error.response?.data?.error?.message || error.message;
+    if (errCode === 131047) {
+      await db.queueWhatsAppAlert({
+        assignmentId,
+        alertType: alertType || 'DOCUMENT_ATTACHMENT',
+        message: caption || `Document ready: ${baseFilename}`,
+        filePath,
+        filename: baseFilename,
+      });
+      console.warn('[WhatsApp] 24h window closed; alert queued for next inbound message (Error 131047)');
+      return { success: false, queued: true, errorCode: 131047, error: errMsg };
+    }
     console.error(`[WhatsApp Document Failed] Error: ${errMsg}`);
     return { success: false, error: errMsg };
+  }
+}
+
+/**
+ * Flushes all PENDING queued WhatsApp alerts once an inbound message opens the 24h window
+ */
+async function flushQueuedWhatsAppAlerts() {
+  if (isFlushingWhatsAppQueue) {
+    return { flushed: 0, skipped: true };
+  }
+
+  const windowOpen = await isWhatsAppWindowOpen();
+  if (!windowOpen) {
+    return { flushed: 0, skipped: true };
+  }
+
+  const queuedItems = await db.getPendingQueuedWhatsAppAlerts();
+  if (!queuedItems || queuedItems.length === 0) {
+    return { flushed: 0 };
+  }
+
+  isFlushingWhatsAppQueue = true;
+  let flushedCount = 0;
+
+  try {
+    console.log(`[WhatsApp Queue] Flushing ${queuedItems.length} queued alert(s)...`);
+
+    for (const item of queuedItems) {
+      let sendRes = null;
+      if (item.file_path && fs.existsSync(item.file_path)) {
+        sendRes = await sendWhatsAppDocument({
+          filePath: item.file_path,
+          filename: item.filename || path.basename(item.file_path),
+          caption: item.message,
+          assignmentId: item.assignment_id,
+          alertType: item.alert_type,
+          bypassWindowCheck: true,
+        });
+      } else {
+        sendRes = await sendWhatsAppMessage({
+          textMessage: item.message,
+          assignmentId: item.assignment_id,
+          alertType: item.alert_type,
+          bypassWindowCheck: true,
+        });
+      }
+
+      if (sendRes && sendRes.success) {
+        await db.markQueuedWhatsAppAlertSent(item.id);
+        if (item.assignment_id && item.alert_type) {
+          await db.recordAlert(
+            item.assignment_id,
+            'WHATSAPP',
+            item.alert_type,
+            config.whatsapp.recipientPhone,
+            item.message
+          );
+        }
+        flushedCount++;
+      }
+    }
+
+    console.log(`[WhatsApp Queue] Successfully flushed ${flushedCount}/${queuedItems.length} queued alert(s).`);
+    return { flushed: flushedCount, total: queuedItems.length };
+  } finally {
+    isFlushingWhatsAppQueue = false;
   }
 }
 
@@ -428,10 +574,14 @@ async function notifyUpcomingDeadline(assignment, matchingFile = null) {
     }
   }
 
-  // Send WhatsApp if not throttled
+  // Send WhatsApp if not throttled (and record only if actually sent, not queued)
   if (!waSentRecently) {
-    const res = await sendWhatsAppMessage({ textMessage: waMessage });
-    if (res.success) {
+    const res = await sendWhatsAppMessage({
+      textMessage: waMessage,
+      assignmentId: assignment.assignment_id,
+      alertType,
+    });
+    if (res.success && !res.queued) {
       await db.recordAlert(
         assignment.assignment_id,
         'WHATSAPP',
@@ -516,8 +666,12 @@ async function notifyAutoSubmitted(assignment, filePath, screenshotPath, confide
   }
 
   // WhatsApp
-  const waRes = await sendWhatsAppMessage({ textMessage: waMessage });
-  if (waRes.success) {
+  const waRes = await sendWhatsAppMessage({
+    textMessage: waMessage,
+    assignmentId: assignment.assignment_id,
+    alertType,
+  });
+  if (waRes.success && !waRes.queued) {
     await db.recordAlert(
       assignment.assignment_id,
       'WHATSAPP',
@@ -605,8 +759,12 @@ async function notifyMissingFileWarning(assignment) {
   }
 
   if (!waSentRecently) {
-    const res = await sendWhatsAppMessage({ textMessage: waMessage });
-    if (res.success) {
+    const res = await sendWhatsAppMessage({
+      textMessage: waMessage,
+      assignmentId: assignment.assignment_id,
+      alertType,
+    });
+    if (res.success && !res.queued) {
       await db.recordAlert(
         assignment.assignment_id,
         'WHATSAPP',
@@ -647,5 +805,7 @@ module.exports = {
   sendWhatsAppDocument,
   sendTelegramMessage,
   sendTelegramDocument,
+  isWhatsAppWindowOpen,
+  flushQueuedWhatsAppAlerts,
 };
 

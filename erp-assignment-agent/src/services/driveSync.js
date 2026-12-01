@@ -135,9 +135,13 @@ async function syncGoogleDriveFiles() {
           source: 'Google Drive',
         });
 
-        // Prompt student on WhatsApp for approval
+        // Prompt student on WhatsApp for approval (queues automatically if 24h window is closed)
         const promptMsg = `📄 *File ready (Google Drive):* \`${sanitizedName}\`\n🎯 *Matched to:* *${asgt.subject}* - *${asgt.title}*\n\nReply *approve* to submit to Sidus, or *cancel* to skip.`;
-        await notifier.sendWhatsAppMessage({ textMessage: promptMsg });
+        await notifier.sendWhatsAppMessage({
+          textMessage: promptMsg,
+          assignmentId: asgt.assignment_id || asgt.assignmentId,
+          alertType: 'DRIVE_APPROVAL_PROMPT',
+        });
 
         // Prompt student on Telegram with interactive inline buttons
         const tgPromptMsg = `📄 *File ready (Google Drive):* \`${sanitizedName}\`\n🎯 *Matched to:* *${asgt.subject}* - *${asgt.title}*\n\nClick below to approve submission to Sidus ERP or cancel:`;
@@ -161,8 +165,11 @@ async function syncGoogleDriveFiles() {
           reasonNote = `\n⚠️ *Detected subject:* \`${matchResult.detectedSubjectCode}\`, but no active FILE UPLOAD assignment was found for this subject on Sidus.\n`;
         }
 
-        const unassignedMsg = `📄 *New File Downloaded from Google Drive:* \`${sanitizedName}\`\n\n❓ Could not automatically determine the target Sidus assignment.${reasonNote}\n\n*Active FILE UPLOAD Assignments:*\n${asgtList}\n\n_Tip: Rename the file to include the subject code (e.g. cs210_lab5.pdf) or send it via WhatsApp with a caption._`;
-        await notifier.sendWhatsAppMessage({ textMessage: unassignedMsg });
+        const unassignedMsg = `📄 *New File Downloaded from Google Drive:* \`${sanitizedName}\`\n\n❓ Could not automatically determine the target Sidus assignment.${reasonNote}\n\n*Active FILE UPLOAD Assignments:*\n${asgtList}\n\n_Tip: Rename the file to include the subject code (e.g. cs210_lab5.pdf) or send it via WhatsApp/Telegram with a caption._`;
+        await notifier.sendWhatsAppMessage({
+          textMessage: unassignedMsg,
+          alertType: 'DRIVE_UNASSIGNED',
+        });
         await telegramBot.sendTelegramMessage(unassignedMsg);
       }
     }
