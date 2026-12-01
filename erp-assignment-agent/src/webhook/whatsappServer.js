@@ -107,6 +107,17 @@ async function handleWebhookPayload(body) {
             const reason =
               errObj.title || errObj.message || errObj.error_data?.details || 'Unknown delivery error';
             console.error(`[WhatsApp Delivery Failed] ID: ${id} | Code: ${code} | Reason: ${reason}`);
+
+            // If Meta asynchronously reports Error 131047, mark the 24h window closed unless a newer inbound arrived
+            if (Number(code) === 131047) {
+              const existingInbound = await db.getLastWhatsAppInboundAt();
+              const failedAtMs = st.timestamp ? Number(st.timestamp) * 1000 : Date.now();
+              const existingMs = existingInbound ? new Date(existingInbound).getTime() : 0;
+              if (!existingInbound || Number.isNaN(existingMs) || failedAtMs >= existingMs) {
+                const expiredIso = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+                await db.setLastWhatsAppInboundAt(expiredIso);
+              }
+            }
           }
         }
       }

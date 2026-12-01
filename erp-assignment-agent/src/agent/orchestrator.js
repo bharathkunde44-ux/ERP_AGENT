@@ -21,13 +21,9 @@ const {
 } = require('./assignmentMatcher');
 
 /**
- * Helper: Sends a concise cycle summary to Telegram when actionable items occurred
+ * Helper: Builds a concise cycle summary message when actionable items occurred
  */
-async function sendTelegramCycleSummary({ pendingCount, executedActions = [], assistantSummary = '' }) {
-  if (!Array.isArray(executedActions) || executedActions.length === 0) {
-    return { skipped: true };
-  }
-
+function buildCycleSummaryMessage({ pendingCount, executedActions = [], assistantSummary = '' }) {
   const lines = [
     `🤖 *Sidus Agent Cycle Summary*`,
     `• Active Deadlines: *${pendingCount}*`,
@@ -57,12 +53,58 @@ async function sendTelegramCycleSummary({ pendingCount, executedActions = [], as
     lines.push(`\n${assistantSummary.trim().slice(0, 600)}`);
   }
 
+  return lines.join('\n');
+}
+
+/**
+ * Helper: Sends a concise cycle summary to Telegram when actionable items occurred
+ */
+async function sendTelegramCycleSummary({ pendingCount, executedActions = [], assistantSummary = '' }) {
+  if (!Array.isArray(executedActions) || executedActions.length === 0) {
+    return { skipped: true };
+  }
+
+  const textMessage = buildCycleSummaryMessage({ pendingCount, executedActions, assistantSummary });
+
   try {
-    return await telegramBot.sendTelegramMessage(lines.join('\n'));
+    return await telegramBot.sendTelegramMessage(textMessage);
   } catch (err) {
     console.warn('[Orchestrator] Telegram cycle summary notice:', err.message);
     return { success: false, error: err.message };
   }
+}
+
+/**
+ * Helper: Sends a concise cycle summary to WhatsApp (respecting optimistic 24h window/queue logic)
+ */
+async function sendWhatsAppCycleSummary({ pendingCount, executedActions = [], assistantSummary = '' }) {
+  if (!Array.isArray(executedActions) || executedActions.length === 0) {
+    return { skipped: true };
+  }
+
+  const textMessage = buildCycleSummaryMessage({ pendingCount, executedActions, assistantSummary });
+
+  try {
+    return await notifier.sendWhatsAppMessage({
+      textMessage,
+      assignmentId: 'SYSTEM_CYCLE',
+      alertType: 'CYCLE_SUMMARY',
+    });
+  } catch (err) {
+    console.warn('[Orchestrator] WhatsApp cycle summary notice:', err.message);
+    return { success: false, error: err.message };
+  }
+}
+
+/**
+ * Sends actionable cycle summaries to both Telegram and WhatsApp
+ */
+async function sendCycleSummaries(params) {
+  const [tgResult, waResult] = await Promise.all([
+    sendTelegramCycleSummary(params),
+    sendWhatsAppCycleSummary(params),
+  ]);
+  return { telegram: tgResult, whatsapp: waResult };
 }
 
 /**
@@ -421,7 +463,7 @@ async function runAgentCycle(options = {}) {
         r.action === 'MISSING_FILE_WARNING' ||
         r.action === 'ONLINE_REMINDER_SENT'
     );
-    await sendTelegramCycleSummary({
+    await sendCycleSummaries({
       pendingCount: pendingDeadlines.length,
       executedActions: heuristicActions,
     });
@@ -527,7 +569,7 @@ RULES:
       console.log(`\n[Groq LLM Summary]:\n${assistantMessage.content}`);
     }
 
-    await sendTelegramCycleSummary({
+    await sendCycleSummaries({
       pendingCount: pendingDeadlines.length,
       executedActions,
       assistantSummary: assistantMessage.content || '',
@@ -546,7 +588,7 @@ RULES:
         r.action === 'MISSING_FILE_WARNING' ||
         r.action === 'ONLINE_REMINDER_SENT'
     );
-    await sendTelegramCycleSummary({
+    await sendCycleSummaries({
       pendingCount: pendingDeadlines.length,
       executedActions: fallbackActions,
     });
@@ -569,4 +611,6 @@ module.exports = {
   runAgentCycle,
   runHeuristicDecisionEngine,
   sendTelegramCycleSummary,
+  sendWhatsAppCycleSummary,
+  sendCycleSummaries,
 };

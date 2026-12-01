@@ -162,18 +162,29 @@ const WHATSAPP_WINDOW_MS = 24 * 60 * 60 * 1000;
 let isFlushingWhatsAppQueue = false;
 
 /**
- * Checks whether the 24-hour WhatsApp customer service window is currently open
+ * Checks whether the 24-hour WhatsApp customer service window is open.
+ * Returns true optimistically when no inbound timestamp is recorded yet
+ * (e.g. fresh container after Render restart/deploy) so automatic alerts attempt delivery.
+ * Only returns false when a recorded timestamp is >= 24 hours old.
  */
 async function isWhatsAppWindowOpen(nowMs = Date.now()) {
   const lastInboundIso = await db.getLastWhatsAppInboundAt();
   if (!lastInboundIso) {
-    return false;
+    return true;
   }
   const lastInboundMs = new Date(lastInboundIso).getTime();
   if (Number.isNaN(lastInboundMs)) {
-    return false;
+    return true;
   }
   return nowMs - lastInboundMs < WHATSAPP_WINDOW_MS;
+}
+
+/**
+ * Records an expired inbound timestamp (>= 24h ago) after Meta returns Error 131047
+ */
+async function markWhatsAppWindowClosedBy131047() {
+  const expiredIso = new Date(Date.now() - WHATSAPP_WINDOW_MS - 60 * 60 * 1000).toISOString();
+  await db.setLastWhatsAppInboundAt(expiredIso);
 }
 
 /**
@@ -236,7 +247,8 @@ async function sendWhatsAppMessage({
   } catch (error) {
     const errCode = error.response?.data?.error?.code;
     const errMsg = error.response?.data?.error?.message || error.message;
-    if (errCode === 131047) {
+    if (Number(errCode) === 131047) {
+      await markWhatsAppWindowClosedBy131047();
       await db.queueWhatsAppAlert({
         assignmentId,
         alertType,
@@ -347,7 +359,8 @@ async function sendWhatsAppDocument({
   } catch (error) {
     const errCode = error.response?.data?.error?.code;
     const errMsg = error.response?.data?.error?.message || error.message;
-    if (errCode === 131047) {
+    if (Number(errCode) === 131047) {
+      await markWhatsAppWindowClosedBy131047();
       await db.queueWhatsAppAlert({
         assignmentId,
         alertType: alertType || 'DOCUMENT_ATTACHMENT',
