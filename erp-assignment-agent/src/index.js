@@ -118,23 +118,21 @@ async function main() {
   // Start Real-Time Assignments Folder Watcher (5s debounce)
   startFolderWatcher();
 
+  // Self-Healing Startup Scan: repopulate DB if ephemeral storage reset to 0 deadlines
+  const recoveryTimer = await scheduleSelfHealingScanIfNeeded({
+    delayMs: 10000,
+    dryRun: isDryRun,
+  });
+
   console.log(`[Mode: 24/7 Daemon] Scheduling background monitor with cron: "${config.agent.cronSchedule}"`);
   console.log('[System] Press Ctrl+C at any time to gracefully stop the agent.\n');
-
-  // Run initial cycle immediately
-  try {
-    await driveSync.syncGoogleDriveFiles().catch((e) => console.warn('[System] Drive sync notice:', e.message));
-    await orchestrator.runAgentCycle({ dryRun: isDryRun });
-  } catch (err) {
-    console.error('[System] Initial cycle error:', err.message);
-  }
 
   // Schedule recurring runs
   const scheduledTask = cron.schedule(config.agent.cronSchedule, async () => {
     console.log(`\n[Cron Trigger] Scheduled check fired at ${new Date().toLocaleTimeString()}...`);
     try {
-      await driveSync.syncGoogleDriveFiles().catch((e) => console.warn('[System] Drive sync notice:', e.message));
       await orchestrator.runAgentCycle({ dryRun: isDryRun });
+      await driveSync.syncGoogleDriveFiles().catch((e) => console.warn('[System] Drive sync notice:', e.message));
     } catch (err) {
       console.error('[System] Scheduled cycle error:', err.message);
     }
@@ -143,6 +141,9 @@ async function main() {
   // Graceful shutdown handling
   const shutdown = async () => {
     console.log('\n[System] Graceful shutdown requested...');
+    if (recoveryTimer) {
+      clearTimeout(recoveryTimer);
+    }
     scheduledTask.stop();
     stopFolderWatcher();
     await stopWhatsAppWebhookServer();
@@ -159,8 +160,88 @@ async function main() {
   process.on('SIGTERM', shutdown);
 }
 
-main().catch(async (error) => {
-  console.error('[Fatal Error]:', error);
-  await db.closeDb();
-  process.exit(1);
-});
+/**
+ * Runs background Sidus ERP scrape + Google Drive sync to repopulate database
+ * and sends a confirmation message to Telegram upon completion.
+ */
+async function performSelfHealingScan({ dryRun = false, deps = {} } = {}) {
+  const dbRef = deps.db || db;
+  const orchestratorRef = deps.orchestrator || orchestrator;
+  const driveSyncRef = deps.driveSync || driveSync;
+  const telegramBotRef = deps.telegramBot || telegramBot;
+
+  console.log('\n[Self-Healing] Starting background Sidus ERP scrape + Google Drive sync...');
+
+  let cycleResult = null;
+  try {
+    cycleResult = await orchestratorRef.runAgentCycle({ dryRun });
+  } catch (err) {
+    console.error('[Self-Healing] Sidus ERP scrape error:', err.message);
+  }
+
+  if (cycleResult && cycleResult.status === 'ALREADY_RUNNING') {
+    console.log('[Self-Healing] Scan already in progress via another trigger; skipping duplicate recovery.');
+    return { status: 'SKIPPED_ALREADY_RUNNING' };
+  }
+
+  try {
+    await driveSyncRef.syncGoogleDriveFiles();
+  } catch (driveErr) {
+    console.warn('[Self-Healing] Google Drive sync notice:', driveErr.message);
+  }
+
+  try {
+    const recoveredDeadlines = await dbRef.getPendingDeadlines();
+    const recoveredCount = Array.isArray(recoveredDeadlines) ? recoveredDeadlines.length : 0;
+    console.log(`[Self-Healing] Auto-recovery scan complete. Active deadlines restored: ${recoveredCount}`);
+
+    await telegramBotRef.sendTelegramMessage(
+      `🔄 *Auto-Recovery Scan Complete:* System initialized cleanly and restored *${recoveredCount}* active Sidus deadline(s).`
+    );
+
+    return { status: 'COMPLETED', recoveredCount };
+  } catch (err) {
+    console.warn('[Self-Healing] Error finalizing recovery confirmation:', err.message);
+    return { status: 'COMPLETED_WITH_WARNINGS', error: err.message };
+  }
+}
+
+/**
+ * Checks active deadline count right after startup; if 0, waits 10s then triggers
+ * a non-blocking background auto-recovery scan.
+ */
+async function scheduleSelfHealingScanIfNeeded({ delayMs = 10000, dryRun = false, deps = {} } = {}) {
+  const dbRef = deps.db || db;
+  const pending = await dbRef.getPendingDeadlines();
+  const activeCount = Array.isArray(pending) ? pending.length : 0;
+
+  if (activeCount > 0) {
+    console.log(`[Self-Healing] Found ${activeCount} active deadline(s) in database. Skipping startup recovery scan.`);
+    return null;
+  }
+
+  console.log(
+    `[Self-Healing] 0 active deadlines found in database (fresh restart). Scheduling background Sidus ERP + Drive scan in ${Math.round(delayMs / 1000)}s...`
+  );
+
+  const timer = setTimeout(() => {
+    performSelfHealingScan({ dryRun, deps }).catch((err) => {
+      console.error('[Self-Healing] Unexpected recovery failure:', err.message);
+    });
+  }, delayMs);
+
+  return timer;
+}
+
+if (require.main === module) {
+  main().catch(async (error) => {
+    console.error('[Fatal Error]:', error);
+    await db.closeDb();
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  performSelfHealingScan,
+  scheduleSelfHealingScanIfNeeded,
+};

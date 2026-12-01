@@ -32,7 +32,11 @@ function createWebhookApp() {
   });
 
   app.get('/health', (req, res) => {
-    res.status(200).send('OK');
+    res.status(200).json({
+      status: 'ok',
+      uptime: Math.floor(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // Telegram Webhook Endpoint (Zero-Conflict Render Mode)
