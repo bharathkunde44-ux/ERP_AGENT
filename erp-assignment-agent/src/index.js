@@ -127,7 +127,7 @@ async function main() {
   console.log(`[Mode: 24/7 Daemon] Scheduling background monitor with cron: "${config.agent.cronSchedule}"`);
   console.log('[System] Press Ctrl+C at any time to gracefully stop the agent.\n');
 
-  // Schedule recurring runs
+  // Schedule recurring full scrape + Drive sync cycles (default every 30 min)
   const scheduledTask = cron.schedule(config.agent.cronSchedule, async () => {
     console.log(`\n[Cron Trigger] Scheduled check fired at ${new Date().toLocaleTimeString()}...`);
     try {
@@ -138,6 +138,15 @@ async function main() {
     }
   });
 
+  // Lightweight DB-only urgency check every 5 minutes to catch exact <=15m due windows accurately
+  const milestoneWatcherTask = cron.schedule('*/5 * * * *', async () => {
+    try {
+      await orchestrator.checkDeadlineMilestonesFromDb();
+    } catch (err) {
+      console.warn('[System] Milestone check notice:', err.message);
+    }
+  });
+
   // Graceful shutdown handling
   const shutdown = async () => {
     console.log('\n[System] Graceful shutdown requested...');
@@ -145,6 +154,7 @@ async function main() {
       clearTimeout(recoveryTimer);
     }
     scheduledTask.stop();
+    milestoneWatcherTask.stop();
     stopFolderWatcher();
     await stopWhatsAppWebhookServer();
     await telegramBot.stopTelegramBot();
@@ -174,7 +184,7 @@ async function performSelfHealingScan({ dryRun = false, deps = {} } = {}) {
 
   let cycleResult = null;
   try {
-    cycleResult = await orchestratorRef.runAgentCycle({ dryRun });
+    cycleResult = await orchestratorRef.runAgentCycle({ dryRun, isInitialBoot: true });
   } catch (err) {
     console.error('[Self-Healing] Sidus ERP scrape error:', err.message);
   }

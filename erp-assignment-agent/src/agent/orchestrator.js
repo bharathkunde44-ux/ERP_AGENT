@@ -12,7 +12,6 @@ const db = require('../db/database');
 const scanner = require('../scanner/folderScanner');
 const notifier = require('../notifications/notifier');
 const erp = require('../browser/erpAutomation');
-const telegramBot = require('../services/telegramBot');
 const {
   SUBJECT_ALIASES,
   normalizeSubjectCodes,
@@ -21,118 +20,74 @@ const {
 } = require('./assignmentMatcher');
 
 /**
- * Helper: Builds a concise cycle summary message when actionable items occurred
+ * Helper: Logs routine cycle summaries strictly to backend console logs
+ * (Never sends routine 30-minute summaries to WhatsApp or Telegram)
  */
-function buildCycleSummaryMessage({ pendingCount, executedActions = [], assistantSummary = '' }) {
-  const lines = [
-    `🤖 *Sidus Agent Cycle Summary*`,
-    `• Active Deadlines: *${pendingCount}*`,
-    `• Actions Executed: *${executedActions.length}*`,
-  ];
+function logCycleSummary({ pendingCount, executedActions = [], assistantSummary = '' }) {
+  console.log('\n' + '='.repeat(60));
+  console.log('SIDUS AGENT CYCLE SUMMARY (BACKEND LOG ONLY)');
+  console.log(`Active Deadlines: ${pendingCount}`);
+  console.log(`Actions Executed: ${executedActions.length}`);
 
-  const actionBullets = executedActions
-    .slice(0, 6)
-    .map((a) => {
-      if (a.action === 'SUBMISSION' || a.action === 'AUTO_SUBMIT') {
-        return `  ✅ Submitted: \`${a.assignmentId}\``;
-      }
-      if (a.action === 'NOTIFICATION' || a.action === 'MISSING_FILE_WARNING') {
-        return `  🚨 Alerted: \`${a.assignmentId}\``;
-      }
-      if (a.action === 'ONLINE_DEADLINE_ALERTS' || a.action === 'ONLINE_REMINDER_SENT') {
-        return `  ⏰ Online Deadlines Reminded (${a.count || 1})`;
-      }
-      return `  • ${a.action}`;
+  if (executedActions.length > 0) {
+    executedActions.forEach((a, idx) => {
+      const detail = a.assignmentId ? ` (${a.assignmentId})` : a.count ? ` (count=${a.count})` : '';
+      console.log(`  ${idx + 1}. ${a.action}${detail}`);
     });
-
-  if (actionBullets.length > 0) {
-    lines.push(actionBullets.join('\n'));
   }
 
   if (assistantSummary) {
-    lines.push(`\n${assistantSummary.trim().slice(0, 600)}`);
+    console.log(`Groq Summary: ${assistantSummary.trim()}`);
   }
 
-  return lines.join('\n');
+  console.log('='.repeat(60) + '\n');
 }
 
 /**
- * Helper: Sends a concise cycle summary to Telegram when actionable items occurred
+ * Helper: Checks all pending deadlines against distinct urgency milestones
+ * (24h, 6h, 1h, <=15m) and sends deduplicated alerts keyed by (assignment_id, milestone_key)
  */
-async function sendTelegramCycleSummary({ pendingCount, executedActions = [], assistantSummary = '' }) {
-  if (!Array.isArray(executedActions) || executedActions.length === 0) {
-    return { skipped: true };
-  }
-
-  const textMessage = buildCycleSummaryMessage({ pendingCount, executedActions, assistantSummary });
-
-  try {
-    return await telegramBot.sendTelegramMessage(textMessage);
-  } catch (err) {
-    console.warn('[Orchestrator] Telegram cycle summary notice:', err.message);
-    return { success: false, error: err.message };
-  }
-}
-
-/**
- * Helper: Sends a concise cycle summary to WhatsApp (respecting optimistic 24h window/queue logic)
- */
-async function sendWhatsAppCycleSummary({ pendingCount, executedActions = [], assistantSummary = '' }) {
-  if (!Array.isArray(executedActions) || executedActions.length === 0) {
-    return { skipped: true };
-  }
-
-  const textMessage = buildCycleSummaryMessage({ pendingCount, executedActions, assistantSummary });
-
-  try {
-    return await notifier.sendWhatsAppMessage({
-      textMessage,
-      assignmentId: 'SYSTEM_CYCLE',
-      alertType: 'CYCLE_SUMMARY',
-    });
-  } catch (err) {
-    console.warn('[Orchestrator] WhatsApp cycle summary notice:', err.message);
-    return { success: false, error: err.message };
-  }
-}
-
-/**
- * Sends actionable cycle summaries to both Telegram and WhatsApp
- */
-async function sendCycleSummaries(params) {
-  const [tgResult, waResult] = await Promise.all([
-    sendTelegramCycleSummary(params),
-    sendWhatsAppCycleSummary(params),
-  ]);
-  return { telegram: tgResult, whatsapp: waResult };
-}
-
-/**
- * Helper: Sends Gmail + WhatsApp reminders for urgent browser-only tasks (Quizzes / Reflective Journals due <= 24h)
- */
-async function checkAndNotifyUrgentOnlineTasks(deadlines) {
+async function checkAndNotifyDeadlineMilestones(deadlines, nowMs = Date.now()) {
   let sentCount = 0;
+
   for (const asgt of deadlines) {
+    const milestone = notifier.getDeadlineMilestone(asgt.due_date, nowMs);
+    if (!milestone) continue;
+
+    const alreadySent = await db.hasMilestoneAlertBeenSent(asgt.assignment_id, milestone.key);
+    if (alreadySent) continue;
+
     const isFileUpload =
       /FILE UPLOAD/i.test(asgt.title) || /Type:\s*FILE UPLOAD/i.test(asgt.description || '');
-    if (isFileUpload) continue;
 
-    const hoursUntilDue = Math.max(
-      0,
-      (new Date(asgt.due_date).getTime() - Date.now()) / (1000 * 60 * 60)
+    console.log(
+      `  [Deadline Milestone ${milestone.key}] [${asgt.subject}] ${asgt.title} (${milestone.label}) -> Dispatching deduplicated alert...`
     );
 
-    if (hoursUntilDue > 0 && hoursUntilDue <= 24) {
-      console.log(
-        `  [Urgent Online Reminder] [${asgt.subject}] ${asgt.title} due in ${hoursUntilDue.toFixed(1)}h -> Triggering Email & WhatsApp...`
-      );
-      await notifier.notifyUpcomingDeadline(asgt, {
-        filename: 'Online Portal Activity (Complete directly on Sidus)',
-      });
+    const matchingFile = isFileUpload
+      ? null
+      : { filename: 'Online Portal Activity (Complete directly on Sidus)' };
+
+    const res = await notifier.notifyUpcomingDeadline(asgt, matchingFile, {
+      milestoneKey: milestone.key,
+    });
+
+    if (res && !res.skipped) {
       sentCount++;
     }
   }
+
   return sentCount;
+}
+
+/**
+ * Lightweight SQLite-only check for deadline urgency milestones (safe for frequent cron)
+ */
+async function checkDeadlineMilestonesFromDb() {
+  await db.initDb();
+  const pendingDeadlines = await db.getPendingDeadlines();
+  if (!pendingDeadlines || pendingDeadlines.length === 0) return 0;
+  return checkAndNotifyDeadlineMilestones(pendingDeadlines);
 }
 
 /**
@@ -219,19 +174,25 @@ async function runHeuristicDecisionEngine({ deadlines, localFiles, dryRun = fals
     );
 
     if (!isFileUpload) {
-      if (hoursUntilDue > 0 && hoursUntilDue <= 24) {
+      const milestone = notifier.getDeadlineMilestone(asgt.due_date);
+      if (milestone && !(await db.hasMilestoneAlertBeenSent(asgt.assignment_id, milestone.key))) {
         console.log(
-          `  [Urgent Online Activity] [${asgt.subject}] ${asgt.title} (Due in ${hoursUntilDue.toFixed(1)}h) -> Sending reminder!`
+          `  [Urgent Online Activity - ${milestone.key}] [${asgt.subject}] ${asgt.title} (${milestone.label}) -> Sending reminder!`
         );
-        await notifier.notifyUpcomingDeadline(asgt, {
-          filename: 'Online Portal Activity (Complete directly on Sidus)',
-        });
-        results.push({
-          assignmentId: asgt.assignment_id,
-          action: 'ONLINE_REMINDER_SENT',
-          file: null,
-          score: 100,
-        });
+        const res = await notifier.notifyUpcomingDeadline(
+          asgt,
+          { filename: 'Online Portal Activity (Complete directly on Sidus)' },
+          { milestoneKey: milestone.key }
+        );
+        if (res && !res.skipped) {
+          results.push({
+            assignmentId: asgt.assignment_id,
+            action: 'ONLINE_REMINDER_SENT',
+            milestoneKey: milestone.key,
+            file: null,
+            score: 100,
+          });
+        }
       } else {
         console.log(`  [Skip Online Activity] [${asgt.subject}] ${asgt.title} (Due in ${hoursUntilDue.toFixed(1)}h)`);
       }
@@ -367,11 +328,23 @@ async function runHeuristicDecisionEngine({ deadlines, localFiles, dryRun = fals
       console.log(`  => No matching file with required assignment number in folder.`);
       let warningSent = false;
       if (hoursUntilDue <= 48 && warningsSentCount < 3) {
-        console.log(`  => ACTION: Urgent FILE UPLOAD due in ${hoursUntilDue.toFixed(1)}h! Sending missing file warning.`);
-        await notifier.notifyMissingFileWarning(asgt);
-        warningsSentCount++;
-        warningSent = true;
+        const alreadyWarned = await db.hasMilestoneAlertBeenSent(asgt.assignment_id, 'MISSING_FILE_WARNING');
+        if (!alreadyWarned) {
+          console.log(`  => ACTION: Urgent FILE UPLOAD due in ${hoursUntilDue.toFixed(1)}h! Sending one-time missing file warning.`);
+          const warnRes = await notifier.notifyMissingFileWarning(asgt);
+          if (warnRes && !warnRes.skipped) {
+            warningsSentCount++;
+            warningSent = true;
+          }
+        }
       }
+
+      // Check milestone alerts (24h, 6h, 1h, <=15m) for still-pending FILE UPLOAD task
+      const milestone = notifier.getDeadlineMilestone(asgt.due_date);
+      if (milestone && !(await db.hasMilestoneAlertBeenSent(asgt.assignment_id, milestone.key))) {
+        await notifier.notifyUpcomingDeadline(asgt, null, { milestoneKey: milestone.key });
+      }
+
       results.push({
         assignmentId: asgt.assignment_id,
         action: warningSent ? 'MISSING_FILE_WARNING' : 'MISSING_FILE',
@@ -390,7 +363,7 @@ let isCycleRunning = false;
  * Main Autonomous Orchestration Cycle
  */
 async function runAgentCycle(options = {}) {
-  const { dryRun = false } = options;
+  const { dryRun = false, isInitialBoot = false } = options;
 
   if (isCycleRunning) {
     console.log(
@@ -408,7 +381,12 @@ async function runAgentCycle(options = {}) {
     console.log('='.repeat(60));
 
   await db.initDb();
-  await db.recordAuditLog('CYCLE_START', { dryRun });
+  await db.recordAuditLog('CYCLE_START', { dryRun, isInitialBoot });
+
+  // Snapshot existing assignment IDs BEFORE scraping so newly uploaded assignments can be detected
+  const existingIdsList = await db.getAllAssignmentIds();
+  const existingIdSet = new Set(existingIdsList);
+  const isFreshContainerSeed = Boolean(isInitialBoot || existingIdSet.size === 0);
 
   // 1. Scrape latest deadlines from ERP portal
   try {
@@ -421,8 +399,25 @@ async function runAgentCycle(options = {}) {
   const pendingDeadlines = await db.getPendingDeadlines();
   console.log(`[Agent Brain] Found ${pendingDeadlines.length} pending assignment(s) in database.`);
 
+  // 2b. During regular scheduled cycles (not fresh recovery boot), alert once per newly uploaded assignment
+  const newAssignmentsNotified = [];
+  if (!isFreshContainerSeed && pendingDeadlines.length > 0) {
+    for (const asgt of pendingDeadlines) {
+      if (!existingIdSet.has(asgt.assignment_id)) {
+        console.log(`[New Assignment Detected] [${asgt.subject}] ${asgt.title} (${asgt.assignment_id})`);
+        const notifyRes = await notifier.notifyNewAssignment(asgt);
+        if (notifyRes && !notifyRes.skipped) {
+          newAssignmentsNotified.push({ action: 'NEW_ASSIGNMENT', assignmentId: asgt.assignment_id });
+        }
+      }
+    }
+  } else if (isFreshContainerSeed && pendingDeadlines.length > 0) {
+    console.log('[New Assignment Check] Fresh container / initial boot detected; seeded DB silently without spamming existing assignments.');
+  }
+
   if (pendingDeadlines.length === 0) {
     console.log('[Agent Brain] No pending assignments requiring action. Cycle finished.');
+    logCycleSummary({ pendingCount: 0, executedActions: [] });
     await db.recordAuditLog('CYCLE_END', { status: 'NO_PENDING_ASSIGNMENTS' });
     return { status: 'NO_PENDING_ASSIGNMENTS' };
   }
@@ -457,13 +452,16 @@ async function runAgentCycle(options = {}) {
       localFiles,
       dryRun,
     });
-    const heuristicActions = results.filter(
-      (r) =>
-        r.action === 'AUTO_SUBMIT' ||
-        r.action === 'MISSING_FILE_WARNING' ||
-        r.action === 'ONLINE_REMINDER_SENT'
-    );
-    await sendCycleSummaries({
+    const heuristicActions = [
+      ...newAssignmentsNotified,
+      ...results.filter(
+        (r) =>
+          r.action === 'AUTO_SUBMIT' ||
+          r.action === 'MISSING_FILE_WARNING' ||
+          r.action === 'ONLINE_REMINDER_SENT'
+      ),
+    ];
+    logCycleSummary({
       pendingCount: pendingDeadlines.length,
       executedActions: heuristicActions,
     });
@@ -490,7 +488,7 @@ RULES:
     },
   ];
 
-  const executedActions = [];
+  const executedActions = [...newAssignmentsNotified];
 
   try {
     console.log(`\n[Groq LLM] Evaluating ${fileUploadDeadlines.length} FILE UPLOAD deadlines against ${compactFiles.length} local files...`);
@@ -548,28 +546,31 @@ RULES:
           const asgt = await db.getDeadlineById(args.assignment_id);
           if (!asgt) continue;
 
+          let notifyRes = null;
           if (args.alert_type === 'MISSING_FILE_WARNING') {
-            await notifier.notifyMissingFileWarning(asgt);
+            notifyRes = await notifier.notifyMissingFileWarning(asgt);
           } else {
             const matchedFile = args.matching_filename ? { filename: args.matching_filename } : null;
-            await notifier.notifyUpcomingDeadline(asgt, matchedFile);
+            const milestone = notifier.getDeadlineMilestone(asgt.due_date);
+            notifyRes = await notifier.notifyUpcomingDeadline(asgt, matchedFile, {
+              milestoneKey: milestone?.key || 'DUE_24H',
+            });
           }
-          executedActions.push({ action: 'NOTIFICATION', assignmentId: args.assignment_id });
+          if (notifyRes && !notifyRes.skipped) {
+            executedActions.push({ action: 'NOTIFICATION', assignmentId: args.assignment_id });
+          }
         }
       }
     }
 
-    // Also alert student about urgent online Quizzes / Reflective Journals due within 24 hours
-    const onlineAlerts = await checkAndNotifyUrgentOnlineTasks(pendingDeadlines);
-    if (onlineAlerts > 0) {
-      executedActions.push({ action: 'ONLINE_DEADLINE_ALERTS', count: onlineAlerts });
+    // Check remaining pending deadlines for distinct urgency milestones (24h, 6h, 1h, <=15m)
+    const remainingPending = await db.getPendingDeadlines();
+    const milestoneAlerts = await checkAndNotifyDeadlineMilestones(remainingPending);
+    if (milestoneAlerts > 0) {
+      executedActions.push({ action: 'DEADLINE_MILESTONE_ALERTS', count: milestoneAlerts });
     }
 
-    if (assistantMessage.content) {
-      console.log(`\n[Groq LLM Summary]:\n${assistantMessage.content}`);
-    }
-
-    await sendCycleSummaries({
+    logCycleSummary({
       pendingCount: pendingDeadlines.length,
       executedActions,
       assistantSummary: assistantMessage.content || '',
@@ -582,23 +583,21 @@ RULES:
       localFiles,
       dryRun,
     });
-    const fallbackActions = results.filter(
-      (r) =>
-        r.action === 'AUTO_SUBMIT' ||
-        r.action === 'MISSING_FILE_WARNING' ||
-        r.action === 'ONLINE_REMINDER_SENT'
-    );
-    await sendCycleSummaries({
+    const fallbackActions = [
+      ...newAssignmentsNotified,
+      ...results.filter(
+        (r) =>
+          r.action === 'AUTO_SUBMIT' ||
+          r.action === 'MISSING_FILE_WARNING' ||
+          r.action === 'ONLINE_REMINDER_SENT'
+      ),
+    ];
+    logCycleSummary({
       pendingCount: pendingDeadlines.length,
       executedActions: fallbackActions,
     });
     return { status: 'COMPLETED_WITH_FALLBACK', results, executedActions: fallbackActions };
   }
-
-  console.log('\n' + '='.repeat(60));
-  console.log(`AUTONOMOUS AGENT CYCLE FINISHED`);
-  console.log(`Executed Actions: ${executedActions.length}`);
-  console.log('='.repeat(60) + '\n');
 
   await db.recordAuditLog('CYCLE_END', { executedActions });
   return { status: 'COMPLETED', executedActions };
@@ -610,7 +609,7 @@ RULES:
 module.exports = {
   runAgentCycle,
   runHeuristicDecisionEngine,
-  sendTelegramCycleSummary,
-  sendWhatsAppCycleSummary,
-  sendCycleSummaries,
+  checkAndNotifyDeadlineMilestones,
+  checkDeadlineMilestonesFromDb,
+  logCycleSummary,
 };

@@ -67,11 +67,21 @@ async function initDb(customDbPath = null) {
       assignment_id TEXT NOT NULL,
       channel TEXT NOT NULL,
       alert_type TEXT NOT NULL,
+      milestone_key TEXT,
       recipient TEXT,
       message TEXT,
       sent_at TEXT NOT NULL
     );
   `);
+
+  // Safe migration for pre-existing alerts_sent tables without milestone_key
+  const alertCols = await dbInstance.all('PRAGMA table_info(alerts_sent);');
+  if (!alertCols.some((c) => c.name === 'milestone_key')) {
+    await dbInstance.exec('ALTER TABLE alerts_sent ADD COLUMN milestone_key TEXT;');
+  }
+  await dbInstance.exec(
+    'CREATE INDEX IF NOT EXISTS idx_alerts_assignment_milestone ON alerts_sent (assignment_id, milestone_key);'
+  );
 
   // Table: Audit log of submission attempts and proof screenshots
   await dbInstance.exec(`
@@ -201,6 +211,15 @@ async function getAllDeadlines() {
 }
 
 /**
+ * Fetches all existing assignment IDs currently stored in deadlines table
+ */
+async function getAllAssignmentIds() {
+  const db = await initDb();
+  const rows = await db.all('SELECT assignment_id FROM deadlines');
+  return rows.map((r) => r.assignment_id);
+}
+
+/**
  * Gets a specific deadline by assignment ID
  */
 async function getDeadlineById(assignmentId) {
@@ -267,15 +286,25 @@ async function getAllLocalFiles() {
 }
 
 /**
- * Checks if a specific alert has been sent within a cooldown period (to prevent spam)
+ * Checks if a specific alert has been sent within a cooldown period (or forever if cooldownHours === null)
  */
 async function hasAlertBeenSent(assignmentId, channel, alertType, cooldownHours = 12) {
   const db = await initDb();
+
+  if (cooldownHours === null || cooldownHours === Infinity) {
+    const row = await db.get(
+      `SELECT id FROM alerts_sent
+       WHERE assignment_id = ? AND channel = ? AND COALESCE(milestone_key, alert_type) = ?`,
+      [assignmentId, channel, alertType]
+    );
+    return Boolean(row);
+  }
+
   const cooldownTimestamp = new Date(Date.now() - cooldownHours * 60 * 60 * 1000).toISOString();
 
   const row = await db.get(
     `SELECT id FROM alerts_sent 
-     WHERE assignment_id = ? AND channel = ? AND alert_type = ? AND sent_at > ?`,
+     WHERE assignment_id = ? AND channel = ? AND COALESCE(milestone_key, alert_type) = ? AND sent_at > ?`,
     [assignmentId, channel, alertType, cooldownTimestamp]
   );
 
@@ -283,16 +312,53 @@ async function hasAlertBeenSent(assignmentId, channel, alertType, cooldownHours 
 }
 
 /**
+ * Checks if an assignment milestone alert has already been recorded in alerts_sent
+ * Keyed by (assignment_id, milestone_key) or optionally narrowed by channel
+ */
+async function hasMilestoneAlertBeenSent(assignmentId, milestoneKey, channel = null) {
+  const db = await initDb();
+
+  if (channel) {
+    const row = await db.get(
+      `SELECT id FROM alerts_sent
+       WHERE assignment_id = ? AND channel = ? AND COALESCE(milestone_key, alert_type) = ?`,
+      [assignmentId, channel, milestoneKey]
+    );
+    return Boolean(row);
+  }
+
+  const row = await db.get(
+    `SELECT id FROM alerts_sent
+     WHERE assignment_id = ? AND COALESCE(milestone_key, alert_type) = ?`,
+    [assignmentId, milestoneKey]
+  );
+  return Boolean(row);
+}
+
+/**
+ * Checks whether a PENDING WhatsApp alert already exists in the queue for an assignment + key
+ */
+async function hasQueuedWhatsAppAlert(assignmentId, milestoneKey) {
+  const db = await initDb();
+  const row = await db.get(
+    "SELECT id FROM queued_whatsapp_alerts WHERE status = 'PENDING' AND assignment_id = ? AND alert_type = ?",
+    [assignmentId, milestoneKey]
+  );
+  return Boolean(row);
+}
+
+/**
  * Records an alert notification in the audit log
  */
-async function recordAlert(assignmentId, channel, alertType, recipient, message) {
+async function recordAlert(assignmentId, channel, alertType, recipient, message, milestoneKey = null) {
   const db = await initDb();
   const now = new Date().toISOString();
+  const resolvedMilestone = milestoneKey || alertType;
 
   await db.run(
-    `INSERT INTO alerts_sent (assignment_id, channel, alert_type, recipient, message, sent_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [assignmentId, channel, alertType, recipient, message, now]
+    `INSERT INTO alerts_sent (assignment_id, channel, alert_type, milestone_key, recipient, message, sent_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [assignmentId, channel, alertType, resolvedMilestone, recipient, message, now]
   );
 }
 
@@ -514,11 +580,14 @@ module.exports = {
   upsertDeadline,
   getPendingDeadlines,
   getAllDeadlines,
+  getAllAssignmentIds,
   getDeadlineById,
   markDeadlineSubmitted,
   upsertLocalFile,
   getAllLocalFiles,
   hasAlertBeenSent,
+  hasMilestoneAlertBeenSent,
+  hasQueuedWhatsAppAlert,
   recordAlert,
   recordSubmission,
   getSubmissions,

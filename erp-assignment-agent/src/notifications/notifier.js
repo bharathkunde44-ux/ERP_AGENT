@@ -520,47 +520,142 @@ async function sendTelegramDocument(filePath, filename, caption = '', options = 
 }
 
 /**
- * Sends upcoming deadline alert with matching file details
+ * Determines assignment type label (FILE UPLOAD / QUIZ / JOURNAL / ASSIGNMENT)
  */
-async function notifyUpcomingDeadline(assignment, matchingFile = null) {
-  const alertType = 'UPCOMING_DEADLINE';
-  const hoursLeft = Math.max(
-    0,
-    Math.round((new Date(assignment.due_date).getTime() - Date.now()) / (1000 * 60 * 60))
-  );
+function resolveAssignmentTypeLabel(assignment) {
+  const title = assignment.title || '';
+  const desc = assignment.description || '';
+  if (/FILE UPLOAD/i.test(title) || /Type:\s*FILE UPLOAD/i.test(desc)) return 'FILE UPLOAD';
+  if (/REFLECTIVE JOURNAL|JOURNAL/i.test(title) || /Type:\s*REFLECTIVE JOURNAL/i.test(desc)) return 'JOURNAL';
+  if (/QUIZ/i.test(title) || /Type:\s*QUIZ/i.test(desc)) return 'QUIZ';
+  const match = desc.match(/Type:\s*([^|]+)/i);
+  return match ? match[1].trim().toUpperCase() : 'ASSIGNMENT';
+}
 
-  // Check cooldown (12 hours) to avoid spamming
-  const emailSentRecently = await db.hasAlertBeenSent(
-    assignment.assignment_id,
-    'EMAIL',
-    alertType,
-    12
-  );
-  const waSentRecently = await db.hasAlertBeenSent(
-    assignment.assignment_id,
-    'WHATSAPP',
-    alertType,
-    12
-  );
+/**
+ * Computes the current urgency milestone for a due date, or null if > 24h or expired
+ */
+function getDeadlineMilestone(dueDateIso, nowMs = Date.now()) {
+  const dueMs = new Date(dueDateIso).getTime();
+  if (Number.isNaN(dueMs)) return null;
+
+  const diffMs = dueMs - nowMs;
+  if (diffMs <= 0) return null;
+
+  const minutesLeft = Math.ceil(diffMs / (1000 * 60));
+
+  if (minutesLeft <= 15) {
+    return { key: 'DUE_15M', label: `FINAL DUE WINDOW (${minutesLeft}m left)`, minutesLeft };
+  }
+  if (minutesLeft <= 60) {
+    return { key: 'DUE_1H', label: `1h Warning (${minutesLeft}m left)`, minutesLeft };
+  }
+  if (minutesLeft <= 6 * 60) {
+    return { key: 'DUE_6H', label: `6h Warning (${(minutesLeft / 60).toFixed(1)}h left)`, minutesLeft };
+  }
+  if (minutesLeft <= 24 * 60) {
+    return { key: 'DUE_24H', label: `24h Warning (${Math.round(minutesLeft / 60)}h left)`, minutesLeft };
+  }
+  return null;
+}
+
+/**
+ * Sends a one-time notification when faculty uploads a brand-new assignment to Sidus ERP.
+ * Deduplicated permanently by (assignment_id, 'NEW_ASSIGNMENT').
+ */
+async function notifyNewAssignment(assignment) {
+  const milestoneKey = 'NEW_ASSIGNMENT';
+  const alreadyAlerted = await db.hasMilestoneAlertBeenSent(assignment.assignment_id, milestoneKey);
+  if (alreadyAlerted) {
+    return { skipped: true };
+  }
+
+  const typeLabel = resolveAssignmentTypeLabel(assignment);
+  const dueFormatted = new Date(assignment.due_date).toLocaleString();
+  const message = `🆕 *New Assignment Uploaded*\n\n📌 *Subject:* ${assignment.subject}\n📝 *Title:* ${assignment.title}\n🏷️ *Type:* ${typeLabel}\n📅 *Due Date:* ${dueFormatted}\n\n🔗 ${assignment.portal_url || config.erp.portalUrl}`;
+
+  let tgRes = { success: false };
+  tgRes = await sendTelegramMessage(message);
+  if (tgRes && tgRes.success) {
+    await db.recordAlert(
+      assignment.assignment_id,
+      'TELEGRAM',
+      milestoneKey,
+      config.telegram?.chatId || 'TELEGRAM',
+      message,
+      milestoneKey
+    );
+  }
+
+  let waRes = { success: false };
+  const waAlreadyQueued = await db.hasQueuedWhatsAppAlert(assignment.assignment_id, milestoneKey);
+  if (!waAlreadyQueued) {
+    waRes = await sendWhatsAppMessage({
+      textMessage: message,
+      assignmentId: assignment.assignment_id,
+      alertType: milestoneKey,
+    });
+    if (waRes.success && !waRes.queued) {
+      await db.recordAlert(
+        assignment.assignment_id,
+        'WHATSAPP',
+        milestoneKey,
+        config.whatsapp.recipientPhone,
+        message,
+        milestoneKey
+      );
+    }
+  }
+
+  return {
+    telegram: Boolean(tgRes?.success),
+    whatsapp: Boolean(waRes?.success && !waRes?.queued),
+    whatsappQueued: Boolean(waRes?.queued),
+  };
+}
+
+/**
+ * Sends upcoming deadline alert at distinct urgency milestones (24h, 6h, 1h, <=15m).
+ * Keyed in alerts_sent by (assignment_id, milestone_key) so warnings never repeat every 30m.
+ */
+async function notifyUpcomingDeadline(assignment, matchingFile = null, options = {}) {
+  const msLeft = new Date(assignment.due_date).getTime() - Date.now();
+  const minutesLeft = Math.max(0, Math.ceil(msLeft / (1000 * 60)));
+  const inferredMilestone = getDeadlineMilestone(assignment.due_date);
+  const milestoneKey = options.milestoneKey || inferredMilestone?.key || 'DUE_24H';
+
+  // Deduplicate permanently by (assignment_id, milestone_key)
+  const alreadyDispatched = await db.hasMilestoneAlertBeenSent(assignment.assignment_id, milestoneKey);
+  if (alreadyDispatched) {
+    return { skipped: true, milestoneKey };
+  }
+
+  const timeRemainingLabel =
+    minutesLeft <= 15
+      ? `${minutesLeft} minute(s) — FINAL DUE WINDOW!`
+      : minutesLeft < 60
+      ? `${minutesLeft} minute(s)`
+      : `${Math.max(1, Math.round(msLeft / (1000 * 60 * 60)))} hours`;
 
   const fileStatus = matchingFile
     ? `Completed file identified (${matchingFile.filename})`
     : 'No matching completed file found yet in college_assignments/';
 
-  const subject = `[ERP Reminder] Upcoming Deadline: ${assignment.subject} - ${assignment.title} (${hoursLeft}h left)`;
+  const subjectPrefix = milestoneKey === 'DUE_15M' ? '[FINAL DUE WINDOW]' : `[ERP Reminder - ${milestoneKey}]`;
+  const subject = `${subjectPrefix} ${assignment.subject} - ${assignment.title} (${timeRemainingLabel})`;
 
   const items = [
     { label: 'Subject', value: assignment.subject },
     { label: 'Assignment', value: assignment.title },
     { label: 'Due Date', value: new Date(assignment.due_date).toLocaleString() },
-    { label: 'Time Remaining', value: `${hoursLeft} hours` },
+    { label: 'Time Remaining', value: timeRemainingLabel },
     { label: 'File Status', value: fileStatus },
   ];
 
   const htmlContent = buildHtmlEmail({
-    title: 'Upcoming College Assignment Deadline',
-    badgeText: `${hoursLeft} Hours Remaining`,
-    badgeColor: hoursLeft <= 24 ? '#e53e3e' : '#dd6b20',
+    title: milestoneKey === 'DUE_15M' ? 'URGENT: Exact Due Window Reached!' : 'Upcoming College Assignment Deadline',
+    badgeText: timeRemainingLabel,
+    badgeColor: minutesLeft <= 60 ? '#e53e3e' : '#dd6b20',
     items,
     ctaText: 'Check ERP Portal',
     ctaUrl: assignment.portal_url || config.erp.portalUrl,
@@ -569,61 +664,58 @@ async function notifyUpcomingDeadline(assignment, matchingFile = null) {
       : 'Please place your completed assignment PDF/DOCX inside the college_assignments folder.',
   });
 
-  const textContent = `Upcoming Deadline Alert!\n\nSubject: ${assignment.subject}\nAssignment: ${assignment.title}\nDue Date: ${assignment.due_date}\nTime Remaining: ${hoursLeft} hours\nLocal File: ${fileStatus}\nPortal: ${assignment.portal_url || config.erp.portalUrl}`;
+  const textContent = `Deadline Alert (${milestoneKey})!\n\nSubject: ${assignment.subject}\nAssignment: ${assignment.title}\nDue Date: ${assignment.due_date}\nTime Remaining: ${timeRemainingLabel}\nLocal File: ${fileStatus}\nPortal: ${assignment.portal_url || config.erp.portalUrl}`;
 
-  const waMessage = `⏰ *ERP Deadline Alert*\n\n📌 *Subject:* ${assignment.subject}\n📝 *Assignment:* ${assignment.title}\n⏳ *Due in:* ${hoursLeft} hours (${new Date(assignment.due_date).toLocaleTimeString()})\n📁 *Status:* ${fileStatus}\n\n🔗 ${assignment.portal_url || config.erp.portalUrl}`;
+  const headerEmoji = milestoneKey === 'DUE_15M' ? '🚨 *FINAL DUE WINDOW*' : '⏰ *ERP Deadline Alert*';
+  const waMessage = `${headerEmoji} (${milestoneKey})\n\n📌 *Subject:* ${assignment.subject}\n📝 *Assignment:* ${assignment.title}\n⏳ *Due in:* ${timeRemainingLabel} (${new Date(assignment.due_date).toLocaleTimeString()})\n📁 *Status:* ${fileStatus}\n\n🔗 ${assignment.portal_url || config.erp.portalUrl}`;
 
-  // Send Email if not throttled
-  if (!emailSentRecently) {
-    const res = await sendEmail({ subject, htmlContent, textContent });
-    if (res.success) {
-      await db.recordAlert(
-        assignment.assignment_id,
-        'EMAIL',
-        alertType,
-        config.email.recipient,
-        subject
-      );
-    }
+  // Email
+  const emailRes = await sendEmail({ subject, htmlContent, textContent });
+  if (emailRes.success) {
+    await db.recordAlert(
+      assignment.assignment_id,
+      'EMAIL',
+      milestoneKey,
+      config.email.recipient,
+      subject,
+      milestoneKey
+    );
   }
 
-  // Send WhatsApp if not throttled (and record only if actually sent, not queued)
-  if (!waSentRecently) {
+  // WhatsApp (avoid duplicate queuing if already PENDING in queue)
+  const waAlreadyQueued = await db.hasQueuedWhatsAppAlert(assignment.assignment_id, milestoneKey);
+  if (!waAlreadyQueued) {
     const res = await sendWhatsAppMessage({
       textMessage: waMessage,
       assignmentId: assignment.assignment_id,
-      alertType,
+      alertType: milestoneKey,
     });
     if (res.success && !res.queued) {
       await db.recordAlert(
         assignment.assignment_id,
         'WHATSAPP',
-        alertType,
+        milestoneKey,
         config.whatsapp.recipientPhone,
-        waMessage
+        waMessage,
+        milestoneKey
       );
     }
   }
 
-  // Send Telegram if not throttled
-  const tgSentRecently = await db.hasAlertBeenSent(
-    assignment.assignment_id,
-    'TELEGRAM',
-    alertType,
-    12
-  );
-  if (!tgSentRecently) {
-    const res = await sendTelegramMessage(waMessage);
-    if (res && res.success) {
-      await db.recordAlert(
-        assignment.assignment_id,
-        'TELEGRAM',
-        alertType,
-        config.telegram?.chatId || 'TELEGRAM',
-        waMessage
-      );
-    }
+  // Telegram
+  const tgRes = await sendTelegramMessage(waMessage);
+  if (tgRes && tgRes.success) {
+    await db.recordAlert(
+      assignment.assignment_id,
+      'TELEGRAM',
+      milestoneKey,
+      config.telegram?.chatId || 'TELEGRAM',
+      waMessage,
+      milestoneKey
+    );
   }
+
+  return { skipped: false, milestoneKey };
 }
 
 /**
@@ -708,27 +800,18 @@ async function notifyAutoSubmitted(assignment, filePath, screenshotPath, confide
 }
 
 /**
- * Sends urgent warning when a deadline is imminent and no matching file exists
+ * Sends one-time urgent warning when a FILE UPLOAD deadline is due soon and no matching file exists.
+ * Keyed in alerts_sent by (assignment_id, 'MISSING_FILE_WARNING') so it never repeats.
  */
-async function notifyMissingFileWarning(assignment) {
-  const alertType = 'MISSING_FILE';
-  const hoursLeft = Math.max(
-    0,
-    Math.round((new Date(assignment.due_date).getTime() - Date.now()) / (1000 * 60 * 60))
-  );
+async function notifyMissingFileWarning(assignment, options = {}) {
+  const milestoneKey = options.milestoneKey || 'MISSING_FILE_WARNING';
+  const alreadyDispatched = await db.hasMilestoneAlertBeenSent(assignment.assignment_id, milestoneKey);
+  if (alreadyDispatched) {
+    return { skipped: true, milestoneKey };
+  }
 
-  const emailSentRecently = await db.hasAlertBeenSent(
-    assignment.assignment_id,
-    'EMAIL',
-    alertType,
-    6
-  );
-  const waSentRecently = await db.hasAlertBeenSent(
-    assignment.assignment_id,
-    'WHATSAPP',
-    alertType,
-    6
-  );
+  const msLeft = new Date(assignment.due_date).getTime() - Date.now();
+  const hoursLeft = Math.max(0, Math.round(msLeft / (1000 * 60 * 60)));
 
   const subject = `[URGENT ERP Alert] Missing Completed File: ${assignment.subject} (${hoursLeft}h left)`;
 
@@ -758,61 +841,61 @@ async function notifyMissingFileWarning(assignment) {
 
   const waMessage = `🚨 *URGENT: Assignment Due Soon!*\n\n📌 *Subject:* ${assignment.subject}\n📝 *Assignment:* ${assignment.title}\n⏳ *Time Left:* ${hoursLeft} hours\n⚠️ *Alert:* No matching file found in college_assignments/.\n\nPlease drop your completed PDF/DOCX file into the folder so the agent can auto-submit.`;
 
-  if (!emailSentRecently) {
-    const res = await sendEmail({ subject, htmlContent, textContent });
-    if (res.success) {
-      await db.recordAlert(
-        assignment.assignment_id,
-        'EMAIL',
-        alertType,
-        config.email.recipient,
-        subject
-      );
-    }
+  // Email
+  const emailRes = await sendEmail({ subject, htmlContent, textContent });
+  if (emailRes.success) {
+    await db.recordAlert(
+      assignment.assignment_id,
+      'EMAIL',
+      milestoneKey,
+      config.email.recipient,
+      subject,
+      milestoneKey
+    );
   }
 
-  if (!waSentRecently) {
+  // WhatsApp
+  const waAlreadyQueued = await db.hasQueuedWhatsAppAlert(assignment.assignment_id, milestoneKey);
+  if (!waAlreadyQueued) {
     const res = await sendWhatsAppMessage({
       textMessage: waMessage,
       assignmentId: assignment.assignment_id,
-      alertType,
+      alertType: milestoneKey,
     });
     if (res.success && !res.queued) {
       await db.recordAlert(
         assignment.assignment_id,
         'WHATSAPP',
-        alertType,
+        milestoneKey,
         config.whatsapp.recipientPhone,
-        waMessage
+        waMessage,
+        milestoneKey
       );
     }
   }
 
-  // Send Telegram if not throttled
-  const tgSentRecently = await db.hasAlertBeenSent(
-    assignment.assignment_id,
-    'TELEGRAM',
-    alertType,
-    6
-  );
-  if (!tgSentRecently) {
-    const res = await sendTelegramMessage(waMessage);
-    if (res && res.success) {
-      await db.recordAlert(
-        assignment.assignment_id,
-        'TELEGRAM',
-        alertType,
-        config.telegram?.chatId || 'TELEGRAM',
-        waMessage
-      );
-    }
+  // Telegram
+  const tgRes = await sendTelegramMessage(waMessage);
+  if (tgRes && tgRes.success) {
+    await db.recordAlert(
+      assignment.assignment_id,
+      'TELEGRAM',
+      milestoneKey,
+      config.telegram?.chatId || 'TELEGRAM',
+      waMessage,
+      milestoneKey
+    );
   }
+
+  return { skipped: false, milestoneKey };
 }
 
 module.exports = {
+  notifyNewAssignment,
   notifyUpcomingDeadline,
   notifyAutoSubmitted,
   notifyMissingFileWarning,
+  getDeadlineMilestone,
   sendEmail,
   sendWhatsAppMessage,
   sendWhatsAppDocument,

@@ -141,10 +141,10 @@ async function runTests() {
     assert.strictEqual(whatsappApiCalls.length, 0, 'Error 131047 rejection must not count as sent');
     assert.strictEqual(await notifier.isWhatsAppWindowOpen(), false, 'Error 131047 must mark 24h window closed');
 
-    const waSentAfter131047 = await db.hasAlertBeenSent('cs210_lab_lab_5', 'WHATSAPP', 'MISSING_FILE', 6);
+    const waSentAfter131047 = await db.hasAlertBeenSent('cs210_lab_lab_5', 'WHATSAPP', 'MISSING_FILE_WARNING', null);
     assert.strictEqual(waSentAfter131047, false, 'Must NOT record WHATSAPP alert in alerts_sent on 131047 queue');
 
-    const tgSentAfter131047 = await db.hasAlertBeenSent('cs210_lab_lab_5', 'TELEGRAM', 'MISSING_FILE', 6);
+    const tgSentAfter131047 = await db.hasAlertBeenSent('cs210_lab_lab_5', 'TELEGRAM', 'MISSING_FILE_WARNING', null);
     assert.strictEqual(tgSentAfter131047, true, 'Telegram MUST still deliver immediately on 131047');
 
     let queued = await db.getPendingQueuedWhatsAppAlerts();
@@ -152,14 +152,14 @@ async function runTests() {
     origConsoleLog('✅ Test 2 Passed: Error 131047 queued alert, closed window, and mirrored to Telegram.\n');
 
     // ------------------------------------------------------------------
-    // Test 3: Recorded Expired Window (>= 24h) + Queue Deduplication + Urgent Online Reminder
+    // Test 3: Recorded Expired Window (>= 24h) + Deduplication + Milestone Reminder
     // ------------------------------------------------------------------
-    origConsoleLog('Test 3: Verification of expired 24h timestamp (>= 24h), queue deduplication & online reminder...');
+    origConsoleLog('Test 3: Verification of expired 24h timestamp (>= 24h), deduplication & milestone reminder...');
     const twentyFiveHoursAgo = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
     await db.setLastWhatsAppInboundAt(twentyFiveHoursAgo);
     assert.strictEqual(await notifier.isWhatsAppWindowOpen(), false, '25h old inbound timestamp must be closed');
 
-    await notifier.notifyMissingFileWarning(missingAsgt); // Deduplicates existing MISSING_FILE row
+    await notifier.notifyMissingFileWarning(missingAsgt); // Skipped cleanly because MISSING_FILE_WARNING already dispatched
     await notifier.notifyUpcomingDeadline(quizAsgt, { filename: 'Online Portal Activity (Complete directly on Sidus)' });
 
     assert.strictEqual(whatsappApiCalls.length, 0, 'Must NOT call WhatsApp API when window >= 24h old');
@@ -168,8 +168,8 @@ async function runTests() {
       'Must log exact 24h window closed message'
     );
     queued = await db.getPendingQueuedWhatsAppAlerts();
-    assert.strictEqual(queued.length, 2, 'Should have 2 distinct queued alerts (MISSING_FILE + UPCOMING_DEADLINE)');
-    origConsoleLog('✅ Test 3 Passed: Expired timestamp closed, queue deduplicated, Telegram mirrored.\n');
+    assert.strictEqual(queued.length, 2, 'Should have 2 distinct queued alerts (MISSING_FILE_WARNING + DUE_24H)');
+    origConsoleLog('✅ Test 3 Passed: Expired timestamp closed, deduplicated, Telegram mirrored.\n');
 
     // ------------------------------------------------------------------
     // Test 4: Async Meta Delivery Failure Status Logging (Error 131047)
@@ -258,41 +258,28 @@ async function runTests() {
     origConsoleLog('✅ Test 5 Passed: Inbound command opened window, replied first, and flushed FIFO.\n');
 
     // ------------------------------------------------------------------
-    // Test 6: Dual-Channel Cycle Summary (WhatsApp + Telegram)
+    // Test 6: Routine Cycle Summary Is Backend-Log Only (Never Sent to Chat)
     // ------------------------------------------------------------------
-    origConsoleLog('Test 6: Verification of dual-channel Sidus Agent Cycle Summary (WhatsApp & Telegram)...');
+    origConsoleLog('Test 6: Verification that routine cycle summaries stay in backend logs only...');
     const waBefore = whatsappApiCalls.length;
     const tgBefore = telegramCalls.length;
 
-    await orchestrator.sendCycleSummaries({
+    orchestrator.logCycleSummary({
       pendingCount: 2,
       executedActions: [
         { action: 'NOTIFICATION', assignmentId: 'cs210_lab_lab_5' },
-        { action: 'ONLINE_DEADLINE_ALERTS', count: 1 },
+        { action: 'DEADLINE_MILESTONE_ALERTS', count: 1 },
       ],
-      assistantSummary: 'Urgent alerts sent.',
+      assistantSummary: 'Routine cycle summary log check.',
     });
 
-    assert.strictEqual(telegramCalls.length, tgBefore + 1, 'Cycle summary must send to Telegram');
-    assert.strictEqual(whatsappApiCalls.length, waBefore + 1, 'Cycle summary must send to WhatsApp when window open');
-    assert.ok(telegramCalls[telegramCalls.length - 1].text.includes('Sidus Agent Cycle Summary'));
-    assert.ok(whatsappApiCalls[whatsappApiCalls.length - 1].payload.text.body.includes('Sidus Agent Cycle Summary'));
-
-    // Also verify cycle summary queues cleanly if WhatsApp window is closed
-    await db.setLastWhatsAppInboundAt(twentyFiveHoursAgo);
-    await orchestrator.sendCycleSummaries({
-      pendingCount: 2,
-      executedActions: [{ action: 'NOTIFICATION', assignmentId: 'cs210_lab_lab_5' }],
-      assistantSummary: 'Queued cycle summary test.',
-    });
-    assert.strictEqual(telegramCalls.length, tgBefore + 2, 'Telegram must still send cycle summary when WA closed');
-    assert.strictEqual(whatsappApiCalls.length, waBefore + 1, 'WhatsApp must queue summary when window closed');
-    const summaryQueued = await db.getPendingQueuedWhatsAppAlerts();
+    assert.strictEqual(telegramCalls.length, tgBefore, 'Routine cycle summary must NOT be sent to Telegram');
+    assert.strictEqual(whatsappApiCalls.length, waBefore, 'Routine cycle summary must NOT be sent to WhatsApp');
     assert.ok(
-      summaryQueued.some((q) => q.alert_type === 'CYCLE_SUMMARY' && q.message.includes('Sidus Agent Cycle Summary')),
-      'Cycle summary must be queued in queued_whatsapp_alerts when window closed'
+      capturedLogs.some((l) => l.includes('SIDUS AGENT CYCLE SUMMARY (BACKEND LOG ONLY)')),
+      'Cycle summary must be written to console logs'
     );
-    origConsoleLog('✅ Test 6 Passed: Cycle summaries sent to both Telegram & WhatsApp using window/queue logic.\n');
+    origConsoleLog('✅ Test 6 Passed: Routine cycle summaries logged to console only.\n');
 
     origConsoleLog('🎉 All Optimistic WhatsApp 24h Window & Cycle Summary Tests Passed!');
   } finally {
