@@ -383,10 +383,10 @@ async function runAgentCycle(options = {}) {
   await db.initDb();
   await db.recordAuditLog('CYCLE_START', { dryRun, isInitialBoot });
 
-  // Snapshot existing assignment IDs BEFORE scraping so newly uploaded assignments can be detected
-  const existingIdsList = await db.getAllAssignmentIds();
-  const existingIdSet = new Set(existingIdsList);
-  const isFreshContainerSeed = Boolean(isInitialBoot || existingIdSet.size === 0);
+  // Snapshot existing assignments BEFORE scraping to detect NEW_ASSIGNMENT & DEADLINE_UPDATED
+  const existingDeadlines = await db.getAllDeadlines();
+  const existingMap = new Map(existingDeadlines.map((r) => [r.assignment_id, r]));
+  const isFreshContainerSeed = Boolean(isInitialBoot || existingMap.size === 0);
 
   // 1. Scrape latest deadlines from ERP portal
   try {
@@ -399,15 +399,34 @@ async function runAgentCycle(options = {}) {
   const pendingDeadlines = await db.getPendingDeadlines();
   console.log(`[Agent Brain] Found ${pendingDeadlines.length} pending assignment(s) in database.`);
 
-  // 2b. During regular scheduled cycles (not fresh recovery boot), alert once per newly uploaded assignment
-  const newAssignmentsNotified = [];
+  // 2b. During regular scheduled cycles (not fresh recovery boot), detect NEW_ASSIGNMENT and DEADLINE_UPDATED
+  const eventActions = [];
   if (!isFreshContainerSeed && pendingDeadlines.length > 0) {
     for (const asgt of pendingDeadlines) {
-      if (!existingIdSet.has(asgt.assignment_id)) {
+      const prev = existingMap.get(asgt.assignment_id);
+
+      if (!prev) {
         console.log(`[New Assignment Detected] [${asgt.subject}] ${asgt.title} (${asgt.assignment_id})`);
         const notifyRes = await notifier.notifyNewAssignment(asgt);
         if (notifyRes && !notifyRes.skipped) {
-          newAssignmentsNotified.push({ action: 'NEW_ASSIGNMENT', assignmentId: asgt.assignment_id });
+          eventActions.push({ action: 'NEW_ASSIGNMENT', assignmentId: asgt.assignment_id });
+        }
+      } else if (prev.due_date && asgt.due_date) {
+        const oldMs = new Date(prev.due_date).getTime();
+        const newMs = new Date(asgt.due_date).getTime();
+        const changed = !Number.isNaN(oldMs) && !Number.isNaN(newMs)
+          ? oldMs !== newMs
+          : prev.due_date !== asgt.due_date;
+
+        if (changed) {
+          console.log(
+            `[Deadline Updated Detected] [${asgt.subject}] ${asgt.title}: ${prev.due_date} -> ${asgt.due_date}`
+          );
+          await db.clearTimeMilestoneAlerts(asgt.assignment_id);
+          const updateRes = await notifier.notifyDeadlineUpdated(asgt, prev.due_date, asgt.due_date);
+          if (updateRes && !updateRes.skipped) {
+            eventActions.push({ action: 'DEADLINE_UPDATED', assignmentId: asgt.assignment_id });
+          }
         }
       }
     }
@@ -453,7 +472,7 @@ async function runAgentCycle(options = {}) {
       dryRun,
     });
     const heuristicActions = [
-      ...newAssignmentsNotified,
+      ...eventActions,
       ...results.filter(
         (r) =>
           r.action === 'AUTO_SUBMIT' ||
@@ -488,7 +507,7 @@ RULES:
     },
   ];
 
-  const executedActions = [...newAssignmentsNotified];
+  const executedActions = [...eventActions];
 
   try {
     console.log(`\n[Groq LLM] Evaluating ${fileUploadDeadlines.length} FILE UPLOAD deadlines against ${compactFiles.length} local files...`);
@@ -584,7 +603,7 @@ RULES:
       dryRun,
     });
     const fallbackActions = [
-      ...newAssignmentsNotified,
+      ...eventActions,
       ...results.filter(
         (r) =>
           r.action === 'AUTO_SUBMIT' ||

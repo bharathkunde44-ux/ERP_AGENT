@@ -139,7 +139,7 @@ async function runTests() {
     assert.strictEqual(notifier.getDeadlineMilestone(new Date(now + 12 * 60 * 60 * 1000).toISOString(), now).key, 'DUE_24H');
     assert.strictEqual(notifier.getDeadlineMilestone(new Date(now + 4 * 60 * 60 * 1000).toISOString(), now).key, 'DUE_6H');
     assert.strictEqual(notifier.getDeadlineMilestone(new Date(now + 45 * 60 * 1000).toISOString(), now).key, 'DUE_1H');
-    assert.strictEqual(notifier.getDeadlineMilestone(new Date(now + 12 * 60 * 1000).toISOString(), now).key, 'DUE_15M');
+    assert.strictEqual(notifier.getDeadlineMilestone(new Date(now + 12 * 60 * 1000).toISOString(), now).key, 'DUE_NOW');
     assert.strictEqual(notifier.getDeadlineMilestone(new Date(now - 5 * 60 * 1000).toISOString(), now), null);
 
     // Move ds201_quiz_new_7 to 12 minutes left (exact <=15m due window) and run DB check twice
@@ -157,15 +157,15 @@ async function runTests() {
     assert.strictEqual(whatsappMessages.length, 2, 'Exact <=15m window must fire WhatsApp alert once');
     assert.ok(telegramMessages[1].includes('FINAL DUE WINDOW'), 'Exact <=15m alert must highlight FINAL DUE WINDOW');
     assert.ok(
-      await db.hasMilestoneAlertBeenSent('ds201_quiz_new_7', 'DUE_15M'),
-      'alerts_sent must record (ds201_quiz_new_7, DUE_15M)'
+      await db.hasMilestoneAlertBeenSent('ds201_quiz_new_7', 'DUE_NOW'),
+      'alerts_sent must record (ds201_quiz_new_7, DUE_NOW)'
     );
 
-    // Re-running milestone check again must skip DUE_15M completely
+    // Re-running milestone check again must skip DUE_NOW completely
     await orchestrator.checkDeadlineMilestonesFromDb();
-    assert.strictEqual(telegramMessages.length, 2, 'Repeated check must NOT re-send DUE_15M');
-    assert.strictEqual(whatsappMessages.length, 2, 'Repeated check must NOT re-send DUE_15M');
-    console.log('✅ Test 3 Passed: Milestones triggered once per key (DUE_15M) without repeating.\n');
+    assert.strictEqual(telegramMessages.length, 2, 'Repeated check must NOT re-send DUE_NOW');
+    assert.strictEqual(whatsappMessages.length, 2, 'Repeated check must NOT re-send DUE_NOW');
+    console.log('✅ Test 3 Passed: Milestones triggered once per key (DUE_NOW) without repeating.\n');
 
     // ------------------------------------------------------------------
     // Test 4: One-Time MISSING_FILE_WARNING Deduplication
@@ -191,6 +191,136 @@ async function runTests() {
       'alerts_sent must record MISSING_FILE_WARNING'
     );
     console.log('✅ Test 4 Passed: MISSING_FILE_WARNING sent strictly once.\n');
+
+    // ------------------------------------------------------------------
+    // Test 5: Sidus End Date Parsing (30 Nov 2026 Start + 3 Dec 2026 End -> 2026-12-03, NOT 2026-12-06)
+    // ------------------------------------------------------------------
+    console.log('Test 5: Verification of Sidus Start Date / End Date column extraction...');
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => {
+      warnings.push(args.join(' '));
+      origWarn.apply(console, args);
+    };
+
+    try {
+      const parsedTwoDates = erp.parseSidusRowDates(
+        ['Lab Report 5\nFILE UPLOAD', 'Backend\nCS210', '30 Nov 2026', '3 Dec 2026', '100', 'Ongoing', 'Open'],
+        'Lab Report 5'
+      );
+
+      assert.strictEqual(parsedTwoDates.startDateStr, '30 Nov 2026', 'Should detect Start Date 30 Nov 2026');
+      assert.strictEqual(parsedTwoDates.endDateStr, '3 Dec 2026', 'Should select second/last End Date 3 Dec 2026');
+      assert.strictEqual(parsedTwoDates.dueDateOnly, '2026-12-03', 'Must parse 3 Dec 2026 strictly as 2026-12-03 (never 2026-12-06)');
+      assert.ok(parsedTwoDates.isoDueDate.startsWith('2026-12-03'), `ISO dueDate must be 2026-12-03, got ${parsedTwoDates.isoDueDate}`);
+      assert.strictEqual(warnings.length, 0, 'Should NOT warn when >= 2 dates exist in row');
+
+      // Also verify row extraction via lightweight Playwright locator stub
+      const mockRowCells = ['Quiz 8\nQUIZ', 'Linear Algebra\nMA113', '30 Nov 2026', '3 Dec 2026', '20', 'Ongoing', 'Open'];
+      const mockPage = {
+        locator: () => ({
+          count: async () => 1,
+          nth: () => ({
+            locator: () => ({
+              count: async () => mockRowCells.length,
+              nth: (idx) => ({
+                innerText: async () => mockRowCells[idx],
+                locator: () => ({ first: () => ({ count: async () => 0 }) }),
+              }),
+            }),
+          }),
+        }),
+      };
+      const extractedRows = await erp.extractTableRowsOnCurrentTab(
+        mockPage,
+        'Theory',
+        'https://www.sidus.net/modules/assessments/assessments',
+        0
+      );
+      assert.strictEqual(extractedRows.length, 1);
+      assert.strictEqual(extractedRows[0].dueDateOnly, '2026-12-03', 'Extracted table row dueDateOnly must be 2026-12-03');
+
+      // Upsert parsed Sidus row into SQLite and confirm stored date is 2026-12-03
+      const upsert1 = await db.upsertDeadline(extractedRows[0]);
+      assert.strictEqual(upsert1.isNew, true);
+      assert.strictEqual(upsert1.dueDateChanged, false);
+      const savedRow = await db.getDeadlineById(extractedRows[0].assignmentId);
+      assert.ok(savedRow.due_date.startsWith('2026-12-03'), `SQLite due_date must be 2026-12-03, got ${savedRow.due_date}`);
+
+      // Verify warning logged when fewer than two dates exist
+      erp.parseSidusRowDates(['Quiz X\nQUIZ', 'Subject\nCS101', '30 Nov 2026', 'Ongoing'], 'Single Date Row');
+      assert.ok(
+        warnings.some((w) => w.includes('fewer than two dates')),
+        'Must log warning when row has fewer than two dates'
+      );
+    } finally {
+      console.warn = origWarn;
+    }
+    console.log('✅ Test 5 Passed: Sidus Start 30 Nov / End 3 Dec parses strictly to 2026-12-03 and saves to SQLite.\n');
+
+    // ------------------------------------------------------------------
+    // Test 6: upsertDeadline Overwrites Existing Rows & DEADLINE_UPDATED Flow
+    // ------------------------------------------------------------------
+    console.log('Test 6: Verification of upsertDeadline overwrite & DEADLINE_UPDATED alert (clearing old milestones)...');
+    const extendedIso = new Date(Date.now() + 96 * 60 * 60 * 1000).toISOString();
+
+    // Mark ma113_theory_quiz_8 submitted first, then confirm ON CONFLICT overwrites title, due_date, status
+    await db.markDeadlineSubmitted('ma113_theory_quiz_8', 'submitted.pdf');
+    const overwriteRes = await db.upsertDeadline({
+      assignmentId: 'ma113_theory_quiz_8',
+      subject: 'MA113 - Linear Algebra',
+      title: 'Quiz 8 Extended (QUIZ)',
+      description: 'Type: QUIZ',
+      dueDate: extendedIso,
+      status: 'PENDING',
+      portalUrl: 'https://www.sidus.net/modules/assessments/assessments',
+    });
+    assert.strictEqual(overwriteRes.isNew, false);
+    assert.strictEqual(overwriteRes.dueDateChanged, true);
+    const reloaded = await db.getDeadlineById('ma113_theory_quiz_8');
+    assert.strictEqual(reloaded.status, 'PENDING', 'ON CONFLICT must overwrite status');
+    assert.strictEqual(reloaded.title, 'Quiz 8 Extended (QUIZ)', 'ON CONFLICT must overwrite title');
+    assert.strictEqual(reloaded.due_date, extendedIso, 'ON CONFLICT must overwrite due_date');
+
+    // Now test orchestrator DEADLINE_UPDATED on ds201_quiz_new_7 (which had DUE_NOW in Test 3)
+    const msgCountBeforeUpdate = telegramMessages.length;
+    const newExtendedDueForQuiz7 = new Date(Date.now() + 80 * 60 * 60 * 1000).toISOString();
+
+    erp.scrapeDeadlines = async () => {
+      await db.upsertDeadline({
+        assignmentId: 'ds201_quiz_new_7',
+        subject: 'DS201 - Foundations of Data Science',
+        title: 'Module 7 Quiz (QUIZ)',
+        description: 'Type: QUIZ',
+        dueDate: newExtendedDueForQuiz7,
+        status: 'PENDING',
+        portalUrl: 'https://www.sidus.net/modules/assessments/assessments',
+      });
+    };
+
+    await orchestrator.runAgentCycle({ dryRun: false });
+
+    assert.strictEqual(telegramMessages.length, msgCountBeforeUpdate + 1, 'DEADLINE_UPDATED must notify Telegram once');
+    assert.strictEqual(whatsappMessages.length, msgCountBeforeUpdate + 1, 'DEADLINE_UPDATED must notify WhatsApp once');
+    assert.ok(
+      telegramMessages[telegramMessages.length - 1].includes('Assignment Deadline Updated'),
+      'Telegram update alert must show Assignment Deadline Updated'
+    );
+    assert.ok(
+      await db.hasMilestoneAlertBeenSent('ds201_quiz_new_7', 'DEADLINE_UPDATED'),
+      'alerts_sent must record DEADLINE_UPDATED'
+    );
+    assert.strictEqual(
+      await db.hasMilestoneAlertBeenSent('ds201_quiz_new_7', 'DUE_NOW'),
+      false,
+      'Old DUE_NOW time milestone must be cleared when deadline updates'
+    );
+
+    // Repeat cycle with unchanged new due date -> must NOT repeat DEADLINE_UPDATED
+    await orchestrator.runAgentCycle({ dryRun: false });
+    assert.strictEqual(telegramMessages.length, msgCountBeforeUpdate + 1, 'Subsequent scan must NOT repeat DEADLINE_UPDATED');
+    assert.strictEqual(whatsappMessages.length, msgCountBeforeUpdate + 1, 'Subsequent scan must NOT repeat DEADLINE_UPDATED');
+    console.log('✅ Test 6 Passed: upsertDeadline overwrites rows cleanly and DEADLINE_UPDATED clears old milestones.\n');
 
     console.log('🎉 All Actionable Notification & Milestone Deduplication Tests Passed!');
   } finally {

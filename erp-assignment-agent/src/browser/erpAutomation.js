@@ -339,6 +339,109 @@ async function checkSession({ portalUrl = null } = {}) {
   }
 }
 
+const MONTHS_MAP = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+};
+
+/**
+ * Parses a calendar date string like "3 Dec 2026" or "30 Nov 2026" into YYYY-MM-DD
+ */
+function parseCalendarDateString(dateStr) {
+  if (!dateStr) return null;
+  const m = String(dateStr).trim().match(/^(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})$/);
+  if (!m) return null;
+
+  const day = parseInt(m[1], 10);
+  const monthNum = MONTHS_MAP[m[2].toLowerCase()];
+  const year = parseInt(m[3], 10);
+
+  if (!monthNum || day < 1 || day > 31) return null;
+
+  const mm = String(monthNum).padStart(2, '0');
+  const dd = String(day).padStart(2, '0');
+  return `${year}-${mm}-${dd}`;
+}
+
+/**
+ * Extracts all date strings from a row's table cells (td) and selects the second/last date
+ * as the assignment's End Date (due_date), logging a warning only if fewer than two dates exist.
+ */
+function parseSidusRowDates(cellTexts = [], rowTitle = '') {
+  const dateRegex = /\b\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}\b/g;
+  const dateMatches = [];
+
+  for (const rawCell of cellTexts) {
+    const cellStr = String(rawCell || '').trim();
+    const matches = cellStr.match(dateRegex);
+    if (matches) {
+      for (const dateStr of matches) {
+        dateMatches.push({ dateStr, cellStr });
+      }
+    }
+  }
+
+  if (dateMatches.length < 2) {
+    console.warn(
+      `[Browser Scraper] Warning: Row "${rowTitle || 'Untitled'}" has fewer than two dates (found ${dateMatches.length}).`
+    );
+  }
+
+  const startMatch = dateMatches[0] || null;
+  const endMatch = dateMatches.length >= 2 ? dateMatches[dateMatches.length - 1] : dateMatches[0] || null;
+
+  if (endMatch) {
+    const ymd = parseCalendarDateString(endMatch.dateStr);
+    if (ymd) {
+      // Preserve explicit HH:MM (with optional AM/PM) if present in the End Date cell; otherwise 23:59:59 IST
+      let hh = 23;
+      let min = 59;
+      let sec = 59;
+      const timeMatch = endMatch.cellStr.match(/\b(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?\b/i);
+      if (timeMatch) {
+        hh = parseInt(timeMatch[1], 10);
+        min = parseInt(timeMatch[2], 10);
+        sec = timeMatch[3] ? parseInt(timeMatch[3], 10) : 0;
+        const ampm = (timeMatch[4] || '').toUpperCase();
+        if (ampm === 'PM' && hh < 12) hh += 12;
+        if (ampm === 'AM' && hh === 12) hh = 0;
+      }
+
+      const hhStr = String(hh).padStart(2, '0');
+      const minStr = String(min).padStart(2, '0');
+      const secStr = String(sec).padStart(2, '0');
+      const parsed = new Date(`${ymd}T${hhStr}:${minStr}:${secStr}+05:30`);
+      if (!Number.isNaN(parsed.getTime())) {
+        return {
+          startDateStr: startMatch ? startMatch.dateStr : '',
+          endDateStr: endMatch.dateStr,
+          dueDateOnly: ymd,
+          isoDueDate: parsed.toISOString(),
+          dateCount: dateMatches.length,
+        };
+      }
+    }
+  }
+
+  return {
+    startDateStr: startMatch ? startMatch.dateStr : '',
+    endDateStr: '',
+    dueDateOnly: '',
+    isoDueDate: new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString(),
+    dateCount: dateMatches.length,
+  };
+}
+
 /**
  * Helper: Extracts Ongoing rows from the active Sidus assessment table
  */
@@ -355,12 +458,16 @@ async function extractTableRowsOnCurrentTab(page, tabName, url, subjectIdx) {
       const cellCount = await cells.count();
       if (cellCount < 6) continue;
 
-      const assessmentCellText = (await cells.nth(0).innerText().catch(() => '')).trim();
-      const subjectCellText = (await cells.nth(1).innerText().catch(() => '')).trim();
-      const startText = (await cells.nth(2).innerText().catch(() => '')).trim();
-      const dueText = (await cells.nth(3).innerText().catch(() => '')).trim();
-      const pointsText = (await cells.nth(4).innerText().catch(() => '')).trim();
-      const statusText = (await cells.nth(5).innerText().catch(() => '')).trim();
+      const allCellTexts = [];
+      for (let c = 0; c < cellCount; c++) {
+        allCellTexts.push((await cells.nth(c).innerText().catch(() => '')).trim());
+      }
+
+      const assessmentCellText = allCellTexts[0] || '';
+      const subjectCellText = allCellTexts[1] || '';
+      const startText = allCellTexts[2] || '';
+      const pointsText = allCellTexts[4] || '';
+      const statusText = allCellTexts[5] || '';
 
       if (!/Ongoing/i.test(statusText)) {
         continue;
@@ -374,17 +481,14 @@ async function extractTableRowsOnCurrentTab(page, tabName, url, subjectIdx) {
       const subjectName = subjectLines[0] || 'Unknown Subject';
       const subjectCode = subjectLines[1] || '';
 
-      const actionCell = cells.nth(6);
+      const actionCell = cells.nth(Math.min(6, cellCount - 1));
       const linkEl = actionCell.locator('a').first();
       const href = (await linkEl.count()) > 0 ? await linkEl.getAttribute('href') : null;
 
-      let isoDueDate;
-      const parsedDue = new Date(`${dueText} 23:59:59`);
-      if (!isNaN(parsedDue.getTime())) {
-        isoDueDate = parsedDue.toISOString();
-      } else {
-        isoDueDate = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
-      }
+      const parsedDates = parseSidusRowDates(allCellTexts, title);
+      const isoDueDate = parsedDates.isoDueDate;
+      const resolvedStart = parsedDates.startDateStr || startText;
+      const resolvedEnd = parsedDates.endDateStr || (allCellTexts[3] || '');
 
       const cleanSlug = `${subjectCode}_${tabName}_${title}`
         .toLowerCase()
@@ -395,8 +499,9 @@ async function extractTableRowsOnCurrentTab(page, tabName, url, subjectIdx) {
         assignmentId: cleanSlug,
         subject: subjectCode ? `${subjectCode} - ${subjectName}` : subjectName,
         title: `${title} (${assessmentType})`,
-        description: `SubjectIndex: ${subjectIdx} | SubjectName: ${subjectName} | SubjectCode: ${subjectCode} | Tab: ${tabName} | Type: ${assessmentType} | Start: ${startText} | Due: ${dueText} | Max Points: ${pointsText}`,
+        description: `SubjectIndex: ${subjectIdx} | SubjectName: ${subjectName} | SubjectCode: ${subjectCode} | Tab: ${tabName} | Type: ${assessmentType} | Start: ${resolvedStart} | Due: ${resolvedEnd} | Max Points: ${pointsText}`,
         dueDate: isoDueDate,
+        dueDateOnly: parsedDates.dueDateOnly || isoDueDate.split('T')[0],
         status: 'PENDING',
         portalUrl: href
           ? `${origin}${href.startsWith('/') ? '' : '/'}${href}`
@@ -586,11 +691,16 @@ async function scrapeAssignments(customPageOrOptions = null, customUrl = null) {
 
           const items = await extractTableRowsOnCurrentTab(page, tabName, url, i);
           for (const item of items) {
-            await db.upsertDeadline(item);
+            const upsertRes = await db.upsertDeadline(item);
+            item.isNew = upsertRes.isNew;
+            item.dueDateChanged = upsertRes.dueDateChanged;
+            item.oldDueDate = upsertRes.oldDueDate;
+            item.newDueDate = upsertRes.newDueDate;
+
             if (!scrapedDeadlines.some((d) => d.assignmentId === item.assignmentId)) {
               scrapedDeadlines.push(item);
               subjectOngoingCount++;
-              console.log(`   -> Found Ongoing: [${item.subject}] ${item.title} (Due: ${item.dueDate.split('T')[0]})`);
+              console.log(`   -> Found Ongoing: [${item.subject}] ${item.title} (Due: ${item.dueDateOnly || item.dueDate.split('T')[0]})`);
             }
           }
         }
@@ -902,4 +1012,7 @@ module.exports = {
   scrapeAssignments,
   scrapeDeadlines: scrapeAssignments,
   submitAssignment,
+  parseCalendarDateString,
+  parseSidusRowDates,
+  extractTableRowsOnCurrentTab,
 };

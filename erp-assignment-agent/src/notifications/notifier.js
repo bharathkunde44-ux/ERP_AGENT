@@ -545,7 +545,7 @@ function getDeadlineMilestone(dueDateIso, nowMs = Date.now()) {
   const minutesLeft = Math.ceil(diffMs / (1000 * 60));
 
   if (minutesLeft <= 15) {
-    return { key: 'DUE_15M', label: `FINAL DUE WINDOW (${minutesLeft}m left)`, minutesLeft };
+    return { key: 'DUE_NOW', label: `FINAL DUE WINDOW (${minutesLeft}m left)`, minutesLeft };
   }
   if (minutesLeft <= 60) {
     return { key: 'DUE_1H', label: `1h Warning (${minutesLeft}m left)`, minutesLeft };
@@ -615,6 +615,62 @@ async function notifyNewAssignment(assignment) {
 }
 
 /**
+ * Sends a one-time notification when faculty updates an existing assignment's due_date on Sidus.
+ * Tracked in alerts_sent by (assignment_id, 'DEADLINE_UPDATED').
+ */
+async function notifyDeadlineUpdated(assignment, oldDueDate, newDueDate) {
+  const milestoneKey = 'DEADLINE_UPDATED';
+  const alreadyAlerted = await db.hasMilestoneAlertBeenSent(assignment.assignment_id, milestoneKey);
+  if (alreadyAlerted) {
+    return { skipped: true };
+  }
+
+  const oldLabel = oldDueDate ? new Date(oldDueDate).toLocaleString() : 'Unknown';
+  const newLabel = new Date(newDueDate || assignment.due_date).toLocaleString();
+  const typeLabel = resolveAssignmentTypeLabel(assignment);
+
+  const message = `📅 *Assignment Deadline Updated*\n\n📌 *Subject:* ${assignment.subject}\n📝 *Title:* ${assignment.title}\n🏷️ *Type:* ${typeLabel}\n🕒 *Previous Due:* ${oldLabel}\n🆕 *New Due:* ${newLabel}\n\n🔗 ${assignment.portal_url || config.erp.portalUrl}`;
+
+  const tgRes = await sendTelegramMessage(message);
+  if (tgRes && tgRes.success) {
+    await db.recordAlert(
+      assignment.assignment_id,
+      'TELEGRAM',
+      milestoneKey,
+      config.telegram?.chatId || 'TELEGRAM',
+      message,
+      milestoneKey
+    );
+  }
+
+  let waRes = { success: false };
+  const waAlreadyQueued = await db.hasQueuedWhatsAppAlert(assignment.assignment_id, milestoneKey);
+  if (!waAlreadyQueued) {
+    waRes = await sendWhatsAppMessage({
+      textMessage: message,
+      assignmentId: assignment.assignment_id,
+      alertType: milestoneKey,
+    });
+    if (waRes.success && !waRes.queued) {
+      await db.recordAlert(
+        assignment.assignment_id,
+        'WHATSAPP',
+        milestoneKey,
+        config.whatsapp.recipientPhone,
+        message,
+        milestoneKey
+      );
+    }
+  }
+
+  return {
+    telegram: Boolean(tgRes?.success),
+    whatsapp: Boolean(waRes?.success && !waRes?.queued),
+    whatsappQueued: Boolean(waRes?.queued),
+  };
+}
+
+/**
  * Sends upcoming deadline alert at distinct urgency milestones (24h, 6h, 1h, <=15m).
  * Keyed in alerts_sent by (assignment_id, milestone_key) so warnings never repeat every 30m.
  */
@@ -641,7 +697,7 @@ async function notifyUpcomingDeadline(assignment, matchingFile = null, options =
     ? `Completed file identified (${matchingFile.filename})`
     : 'No matching completed file found yet in college_assignments/';
 
-  const subjectPrefix = milestoneKey === 'DUE_15M' ? '[FINAL DUE WINDOW]' : `[ERP Reminder - ${milestoneKey}]`;
+  const subjectPrefix = milestoneKey === 'DUE_NOW' ? '[FINAL DUE WINDOW]' : `[ERP Reminder - ${milestoneKey}]`;
   const subject = `${subjectPrefix} ${assignment.subject} - ${assignment.title} (${timeRemainingLabel})`;
 
   const items = [
@@ -653,7 +709,7 @@ async function notifyUpcomingDeadline(assignment, matchingFile = null, options =
   ];
 
   const htmlContent = buildHtmlEmail({
-    title: milestoneKey === 'DUE_15M' ? 'URGENT: Exact Due Window Reached!' : 'Upcoming College Assignment Deadline',
+    title: milestoneKey === 'DUE_NOW' ? 'URGENT: Exact Due Window Reached!' : 'Upcoming College Assignment Deadline',
     badgeText: timeRemainingLabel,
     badgeColor: minutesLeft <= 60 ? '#e53e3e' : '#dd6b20',
     items,
@@ -666,7 +722,7 @@ async function notifyUpcomingDeadline(assignment, matchingFile = null, options =
 
   const textContent = `Deadline Alert (${milestoneKey})!\n\nSubject: ${assignment.subject}\nAssignment: ${assignment.title}\nDue Date: ${assignment.due_date}\nTime Remaining: ${timeRemainingLabel}\nLocal File: ${fileStatus}\nPortal: ${assignment.portal_url || config.erp.portalUrl}`;
 
-  const headerEmoji = milestoneKey === 'DUE_15M' ? '🚨 *FINAL DUE WINDOW*' : '⏰ *ERP Deadline Alert*';
+  const headerEmoji = milestoneKey === 'DUE_NOW' ? '🚨 *FINAL DUE WINDOW*' : '⏰ *ERP Deadline Alert*';
   const waMessage = `${headerEmoji} (${milestoneKey})\n\n📌 *Subject:* ${assignment.subject}\n📝 *Assignment:* ${assignment.title}\n⏳ *Due in:* ${timeRemainingLabel} (${new Date(assignment.due_date).toLocaleTimeString()})\n📁 *Status:* ${fileStatus}\n\n🔗 ${assignment.portal_url || config.erp.portalUrl}`;
 
   // Email
@@ -892,6 +948,7 @@ async function notifyMissingFileWarning(assignment, options = {}) {
 
 module.exports = {
   notifyNewAssignment,
+  notifyDeadlineUpdated,
   notifyUpcomingDeadline,
   notifyAutoSubmitted,
   notifyMissingFileWarning,

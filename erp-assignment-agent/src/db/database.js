@@ -162,11 +162,32 @@ async function initDb(customDbPath = null) {
 }
 
 /**
- * Upserts a scraped assignment deadline
+ * Upserts a scraped assignment deadline.
+ * Always overwrites due_date, title, and status on conflict and returns change metadata.
  */
 async function upsertDeadline(deadline) {
   const db = await initDb();
   const now = new Date().toISOString();
+
+  const existing = await db.get(
+    'SELECT assignment_id, due_date, title, status FROM deadlines WHERE assignment_id = ?',
+    [deadline.assignmentId]
+  );
+
+  const isNew = !existing;
+  const oldDueDate = existing ? existing.due_date : null;
+  const newDueDate = deadline.dueDate;
+
+  let dueDateChanged = false;
+  if (!isNew && oldDueDate && newDueDate) {
+    const oldMs = new Date(oldDueDate).getTime();
+    const newMs = new Date(newDueDate).getTime();
+    if (!Number.isNaN(oldMs) && !Number.isNaN(newMs)) {
+      dueDateChanged = oldMs !== newMs;
+    } else {
+      dueDateChanged = oldDueDate !== newDueDate;
+    }
+  }
 
   const query = `
     INSERT INTO deadlines (
@@ -177,9 +198,9 @@ async function upsertDeadline(deadline) {
       subject = excluded.subject,
       description = excluded.description,
       due_date = excluded.due_date,
+      status = excluded.status,
       portal_url = excluded.portal_url,
-      last_scraped_at = excluded.last_scraped_at
-    WHERE deadlines.status != 'SUBMITTED';
+      last_scraped_at = excluded.last_scraped_at;
   `;
 
   await db.run(query, [
@@ -192,6 +213,13 @@ async function upsertDeadline(deadline) {
     deadline.portalUrl || '',
     now,
   ]);
+
+  return {
+    isNew,
+    dueDateChanged,
+    oldDueDate,
+    newDueDate,
+  };
 }
 
 /**
@@ -359,6 +387,26 @@ async function recordAlert(assignmentId, channel, alertType, recipient, message,
     `INSERT INTO alerts_sent (assignment_id, channel, alert_type, milestone_key, recipient, message, sent_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
     [assignmentId, channel, alertType, resolvedMilestone, recipient, message, now]
+  );
+}
+
+/**
+ * Clears old time milestone alerts (and prior DEADLINE_UPDATED rows) when faculty changes an assignment's due_date
+ */
+async function clearTimeMilestoneAlerts(assignmentId) {
+  const db = await initDb();
+  await db.run(
+    `DELETE FROM alerts_sent
+     WHERE assignment_id = ?
+       AND COALESCE(milestone_key, alert_type) IN ('DUE_24H', 'DUE_6H', 'DUE_1H', 'DUE_NOW', 'DUE_15M', 'UPCOMING_DEADLINE', 'DEADLINE_UPDATED')`,
+    [assignmentId]
+  );
+  await db.run(
+    `DELETE FROM queued_whatsapp_alerts
+     WHERE status = 'PENDING'
+       AND assignment_id = ?
+       AND alert_type IN ('DUE_24H', 'DUE_6H', 'DUE_1H', 'DUE_NOW', 'DUE_15M', 'UPCOMING_DEADLINE', 'DEADLINE_UPDATED')`,
+    [assignmentId]
   );
 }
 
@@ -589,6 +637,7 @@ module.exports = {
   hasMilestoneAlertBeenSent,
   hasQueuedWhatsAppAlert,
   recordAlert,
+  clearTimeMilestoneAlerts,
   recordSubmission,
   getSubmissions,
   recordAuditLog,
