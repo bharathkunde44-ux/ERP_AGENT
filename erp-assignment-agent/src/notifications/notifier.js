@@ -673,11 +673,21 @@ async function notifyDeadlineUpdated(assignment, oldDueDate, newDueDate) {
 /**
  * Sends upcoming deadline alert at distinct urgency milestones (24h, 6h, 1h, <=15m).
  * Keyed in alerts_sent by (assignment_id, milestone_key) so warnings never repeat every 30m.
+ * Never fires countdown milestones while opens_at is still in the future.
  */
 async function notifyUpcomingDeadline(assignment, matchingFile = null, options = {}) {
-  const msLeft = new Date(assignment.due_date).getTime() - Date.now();
+  const nowMs = options.nowMs !== undefined ? options.nowMs : Date.now();
+  const opensAtIso = assignment.opens_at || assignment.opensAt || null;
+  if (opensAtIso) {
+    const opensMs = new Date(opensAtIso).getTime();
+    if (!Number.isNaN(opensMs) && opensMs > nowMs) {
+      return { skipped: true, reason: 'OPENS_IN_FUTURE', opensAt: opensAtIso };
+    }
+  }
+
+  const msLeft = new Date(assignment.due_date).getTime() - nowMs;
   const minutesLeft = Math.max(0, Math.ceil(msLeft / (1000 * 60)));
-  const inferredMilestone = getDeadlineMilestone(assignment.due_date);
+  const inferredMilestone = getDeadlineMilestone(assignment.due_date, nowMs);
   const milestoneKey = options.milestoneKey || inferredMilestone?.key || 'DUE_24H';
 
   // Deduplicate permanently by (assignment_id, milestone_key)

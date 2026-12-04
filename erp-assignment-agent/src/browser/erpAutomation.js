@@ -374,19 +374,54 @@ function parseCalendarDateString(dateStr) {
 }
 
 /**
- * Extracts all date strings from a row's table cells (td) and selects the second/last date
- * as the assignment's End Date (due_date), logging a warning only if fewer than two dates exist.
+ * Extracts all date strings from a row's table cells (td) after stripping "Opens ..." status text,
+ * parses opens_at separately if present, and selects the 2nd date column (Due Date) normalized
+ * to 23:59:00+05:30 (11:59 PM IST) when no explicit clock time is specified in the Due Date cell.
  */
 function parseSidusRowDates(cellTexts = [], rowTitle = '') {
+  const opensRegex = /Opens\s+(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})(?:\s*,?\s*(\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?))?/i;
+  const opensStripRegex = /Opens\s+\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}[^|\n\r]*/gi;
   const dateRegex = /\b\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}\b/g;
+
+  let opensAt = null;
   const dateMatches = [];
 
   for (const rawCell of cellTexts) {
     const cellStr = String(rawCell || '').trim();
-    const matches = cellStr.match(dateRegex);
+
+    // Separately capture "Opens <date>, <time>" if present
+    if (!opensAt) {
+      const om = cellStr.match(opensRegex);
+      if (om) {
+        const openYmd = parseCalendarDateString(om[1]);
+        if (openYmd) {
+          let oh = 0;
+          let omin = 0;
+          let osec = 0;
+          if (om[2]) {
+            const tm = om[2].trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+            if (tm) {
+              oh = parseInt(tm[1], 10);
+              omin = parseInt(tm[2], 10);
+              osec = tm[3] ? parseInt(tm[3], 10) : 0;
+              const ampm = (tm[4] || '').toUpperCase();
+              if (ampm === 'PM' && oh < 12) oh += 12;
+              if (ampm === 'AM' && oh === 12) oh = 0;
+            }
+          }
+          opensAt = `${openYmd}T${String(oh).padStart(2, '0')}:${String(omin).padStart(2, '0')}:${String(osec).padStart(2, '0')}+05:30`;
+        }
+      }
+    }
+
+    // Strip any "Opens ..." substring before extracting Start Date & Due Date columns
+    const cleanedCell = cellStr.replace(opensStripRegex, '').trim();
+    if (!cleanedCell) continue;
+
+    const matches = cleanedCell.match(dateRegex);
     if (matches) {
       for (const dateStr of matches) {
-        dateMatches.push({ dateStr, cellStr });
+        dateMatches.push({ dateStr, cellStr: cleanedCell });
       }
     }
   }
@@ -397,17 +432,23 @@ function parseSidusRowDates(cellTexts = [], rowTitle = '') {
     );
   }
 
+  // Strictly use 1st date as Start Date and 2nd date column as Due Date
   const startMatch = dateMatches[0] || null;
-  const endMatch = dateMatches.length >= 2 ? dateMatches[dateMatches.length - 1] : dateMatches[0] || null;
+  const endMatch = dateMatches.length >= 2 ? dateMatches[1] : dateMatches[0] || null;
 
   if (endMatch) {
     const ymd = parseCalendarDateString(endMatch.dateStr);
     if (ymd) {
-      // Preserve explicit HH:MM (with optional AM/PM) if present in the End Date cell; otherwise 23:59:59 IST
+      // Preserve explicit clock time ONLY if attached to Due Date itself; otherwise normalize to 23:59:00+05:30 (11:59 PM IST)
       let hh = 23;
       let min = 59;
-      let sec = 59;
-      const timeMatch = endMatch.cellStr.match(/\b(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?\b/i);
+      let sec = 0;
+      const escapedEndDate = endMatch.dateStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const timeAfterEndRegex = new RegExp(
+        `${escapedEndDate}(?:\\s*,?\\s*(\\d{1,2}):(\\d{2})(?::(\\d{2}))?\\s*(AM|PM)?)`,
+        'i'
+      );
+      const timeMatch = endMatch.cellStr.match(timeAfterEndRegex);
       if (timeMatch) {
         hh = parseInt(timeMatch[1], 10);
         min = parseInt(timeMatch[2], 10);
@@ -420,13 +461,15 @@ function parseSidusRowDates(cellTexts = [], rowTitle = '') {
       const hhStr = String(hh).padStart(2, '0');
       const minStr = String(min).padStart(2, '0');
       const secStr = String(sec).padStart(2, '0');
-      const parsed = new Date(`${ymd}T${hhStr}:${minStr}:${secStr}+05:30`);
+      const normalizedDue = `${ymd}T${hhStr}:${minStr}:${secStr}+05:30`;
+      const parsed = new Date(normalizedDue);
       if (!Number.isNaN(parsed.getTime())) {
         return {
           startDateStr: startMatch ? startMatch.dateStr : '',
           endDateStr: endMatch.dateStr,
           dueDateOnly: ymd,
-          isoDueDate: parsed.toISOString(),
+          isoDueDate: normalizedDue,
+          opensAt,
           dateCount: dateMatches.length,
         };
       }
@@ -438,6 +481,7 @@ function parseSidusRowDates(cellTexts = [], rowTitle = '') {
     endDateStr: '',
     dueDateOnly: '',
     isoDueDate: new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString(),
+    opensAt,
     dateCount: dateMatches.length,
   };
 }
@@ -499,9 +543,10 @@ async function extractTableRowsOnCurrentTab(page, tabName, url, subjectIdx) {
         assignmentId: cleanSlug,
         subject: subjectCode ? `${subjectCode} - ${subjectName}` : subjectName,
         title: `${title} (${assessmentType})`,
-        description: `SubjectIndex: ${subjectIdx} | SubjectName: ${subjectName} | SubjectCode: ${subjectCode} | Tab: ${tabName} | Type: ${assessmentType} | Start: ${resolvedStart} | Due: ${resolvedEnd} | Max Points: ${pointsText}`,
+        description: `SubjectIndex: ${subjectIdx} | SubjectName: ${subjectName} | SubjectCode: ${subjectCode} | Tab: ${tabName} | Type: ${assessmentType} | Start: ${resolvedStart} | Due: ${resolvedEnd}${parsedDates.opensAt ? ` | Opens: ${parsedDates.opensAt}` : ''} | Max Points: ${pointsText}`,
         dueDate: isoDueDate,
         dueDateOnly: parsedDates.dueDateOnly || isoDueDate.split('T')[0],
+        opensAt: parsedDates.opensAt || null,
         status: 'PENDING',
         portalUrl: href
           ? `${origin}${href.startsWith('/') ? '' : '/'}${href}`

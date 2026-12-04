@@ -36,6 +36,7 @@ async function initDb(customDbPath = null) {
       subject TEXT NOT NULL,
       description TEXT,
       due_date TEXT NOT NULL,
+      opens_at TEXT,
       status TEXT DEFAULT 'PENDING',
       portal_url TEXT,
       last_scraped_at TEXT NOT NULL,
@@ -43,6 +44,12 @@ async function initDb(customDbPath = null) {
       submission_path TEXT
     );
   `);
+
+  // Safe migration for pre-existing deadlines tables without opens_at
+  const deadlineCols = await dbInstance.all('PRAGMA table_info(deadlines);');
+  if (!deadlineCols.some((c) => c.name === 'opens_at')) {
+    await dbInstance.exec('ALTER TABLE deadlines ADD COLUMN opens_at TEXT;');
+  }
 
   // Table: Scanned local assignment files
   await dbInstance.exec(`
@@ -191,13 +198,14 @@ async function upsertDeadline(deadline) {
 
   const query = `
     INSERT INTO deadlines (
-      assignment_id, title, subject, description, due_date, status, portal_url, last_scraped_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      assignment_id, title, subject, description, due_date, opens_at, status, portal_url, last_scraped_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(assignment_id) DO UPDATE SET
       title = excluded.title,
       subject = excluded.subject,
       description = excluded.description,
       due_date = excluded.due_date,
+      opens_at = excluded.opens_at,
       status = excluded.status,
       portal_url = excluded.portal_url,
       last_scraped_at = excluded.last_scraped_at;
@@ -209,10 +217,28 @@ async function upsertDeadline(deadline) {
     deadline.subject,
     deadline.description || '',
     deadline.dueDate,
+    deadline.opensAt || deadline.opens_at || null,
     deadline.status || 'PENDING',
     deadline.portalUrl || '',
     now,
   ]);
+
+  // Whenever due_date shifts, reset prior urgency milestone alerts so genuine reminders fire cleanly
+  if (dueDateChanged) {
+    await db.run(
+      `DELETE FROM alerts_sent
+       WHERE assignment_id = ?
+         AND COALESCE(milestone_key, alert_type) IN ('DUE_24H', 'DUE_6H', 'DUE_1H', 'DUE_NOW', 'DUE_15M', 'UPCOMING_DEADLINE')`,
+      [deadline.assignmentId]
+    );
+    await db.run(
+      `DELETE FROM queued_whatsapp_alerts
+       WHERE status = 'PENDING'
+         AND assignment_id = ?
+         AND alert_type IN ('DUE_24H', 'DUE_6H', 'DUE_1H', 'DUE_NOW', 'DUE_15M', 'UPCOMING_DEADLINE')`,
+      [deadline.assignmentId]
+    );
+  }
 
   return {
     isNew,

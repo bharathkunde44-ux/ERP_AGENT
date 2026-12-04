@@ -44,13 +44,29 @@ function logCycleSummary({ pendingCount, executedActions = [], assistantSummary 
 }
 
 /**
+ * Helper: Returns true if an assessment has an opens_at timestamp that is still in the future
+ */
+function isAssignmentOpensInFuture(assignment, nowMs = Date.now()) {
+  const opensAtIso = assignment?.opens_at || assignment?.opensAt || null;
+  if (!opensAtIso) return false;
+  const opensMs = new Date(opensAtIso).getTime();
+  return !Number.isNaN(opensMs) && opensMs > nowMs;
+}
+
+/**
  * Helper: Checks all pending deadlines against distinct urgency milestones
- * (24h, 6h, 1h, <=15m) and sends deduplicated alerts keyed by (assignment_id, milestone_key)
+ * (24h, 6h, 1h, <=15m) and sends deduplicated alerts keyed by (assignment_id, milestone_key).
+ * Skips assignments whose opens_at is still in the future.
  */
 async function checkAndNotifyDeadlineMilestones(deadlines, nowMs = Date.now()) {
   let sentCount = 0;
 
   for (const asgt of deadlines) {
+    if (isAssignmentOpensInFuture(asgt, nowMs)) {
+      console.log(`  [Skip Future Opening] [${asgt.subject}] ${asgt.title} opens at ${asgt.opens_at || asgt.opensAt}`);
+      continue;
+    }
+
     const milestone = notifier.getDeadlineMilestone(asgt.due_date, nowMs);
     if (!milestone) continue;
 
@@ -70,6 +86,7 @@ async function checkAndNotifyDeadlineMilestones(deadlines, nowMs = Date.now()) {
 
     const res = await notifier.notifyUpcomingDeadline(asgt, matchingFile, {
       milestoneKey: milestone.key,
+      nowMs,
     });
 
     if (res && !res.skipped) {
@@ -174,6 +191,10 @@ async function runHeuristicDecisionEngine({ deadlines, localFiles, dryRun = fals
     );
 
     if (!isFileUpload) {
+      if (isAssignmentOpensInFuture(asgt)) {
+        console.log(`  [Skip Future Opening] [${asgt.subject}] ${asgt.title} opens at ${asgt.opens_at || asgt.opensAt}`);
+        continue;
+      }
       const milestone = notifier.getDeadlineMilestone(asgt.due_date);
       if (milestone && !(await db.hasMilestoneAlertBeenSent(asgt.assignment_id, milestone.key))) {
         console.log(
@@ -339,10 +360,12 @@ async function runHeuristicDecisionEngine({ deadlines, localFiles, dryRun = fals
         }
       }
 
-      // Check milestone alerts (24h, 6h, 1h, <=15m) for still-pending FILE UPLOAD task
-      const milestone = notifier.getDeadlineMilestone(asgt.due_date);
-      if (milestone && !(await db.hasMilestoneAlertBeenSent(asgt.assignment_id, milestone.key))) {
-        await notifier.notifyUpcomingDeadline(asgt, null, { milestoneKey: milestone.key });
+      // Check milestone alerts (24h, 6h, 1h, <=15m) for still-pending FILE UPLOAD task (unless opens in future)
+      if (!isAssignmentOpensInFuture(asgt)) {
+        const milestone = notifier.getDeadlineMilestone(asgt.due_date);
+        if (milestone && !(await db.hasMilestoneAlertBeenSent(asgt.assignment_id, milestone.key))) {
+          await notifier.notifyUpcomingDeadline(asgt, null, { milestoneKey: milestone.key });
+        }
       }
 
       results.push({
@@ -630,5 +653,6 @@ module.exports = {
   runHeuristicDecisionEngine,
   checkAndNotifyDeadlineMilestones,
   checkDeadlineMilestonesFromDb,
+  isAssignmentOpensInFuture,
   logCycleSummary,
 };
