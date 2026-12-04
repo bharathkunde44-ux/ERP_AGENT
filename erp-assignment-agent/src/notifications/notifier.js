@@ -866,10 +866,110 @@ async function notifyAutoSubmitted(assignment, filePath, screenshotPath, confide
 }
 
 /**
+ * Formats an ISO/timestamp string in human-readable IST (Asia/Kolkata), independent of OS TZ.
+ */
+const IST_SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function formatIstShort(dateInput) {
+  const ms = typeof dateInput === 'number' ? dateInput : new Date(dateInput).getTime();
+  if (Number.isNaN(ms)) return String(dateInput || '');
+  const ist = new Date(ms + 5.5 * 60 * 60 * 1000);
+  const day = ist.getUTCDate();
+  const mon = IST_SHORT_MONTHS[ist.getUTCMonth()];
+  const year = ist.getUTCFullYear();
+  let hh = ist.getUTCHours();
+  const min = String(ist.getUTCMinutes()).padStart(2, '0');
+  const ampm = hh >= 12 ? 'pm' : 'am';
+  hh = hh % 12 || 12;
+  return `${day} ${mon} ${year}, ${hh}:${min} ${ampm} IST`;
+}
+
+/**
+ * Builds the formatted Sidus ERP deadlines status report for WhatsApp & Telegram.
+ * Separates assessments whose opens_at is still in the future into UPCOMING (Not Yet Open)
+ * so they never appear under CRITICAL (Due in < 24 Hours).
+ */
+function buildDeadlinesStatusReport(pending = [], options = {}) {
+  if (!pending || pending.length === 0) {
+    return '🎉 *All Caught Up!* No pending deadlines found on Sidus ERP.';
+  }
+
+  const nowMs = options.nowMs !== undefined ? options.nowMs : Date.now();
+  const urgent24 = [];
+  const soon72 = [];
+  const notYetOpen = [];
+  const later = [];
+
+  for (const d of pending) {
+    const dueMs = new Date(d.due_date || d.dueDate).getTime();
+    const opensAtIso = d.opens_at || d.opensAt || null;
+    const opensMs = opensAtIso ? new Date(opensAtIso).getTime() : NaN;
+    const isUnopened = !Number.isNaN(opensMs) && nowMs < opensMs;
+
+    const hoursLeft = Math.max(0, Math.round((dueMs - nowMs) / (1000 * 60 * 60)));
+    const isFileUpload = /FILE UPLOAD/i.test(d.title) || /Type:\s*FILE UPLOAD/i.test(d.description || '');
+    const isJournal = /REFLECTIVE JOURNAL/i.test(d.title);
+    const isQuiz = /QUIZ/i.test(d.title);
+
+    const typeBadge = isFileUpload ? '📎 FILE UPLOAD' : isJournal ? '📝 JOURNAL' : isQuiz ? '❓ QUIZ' : '📌 TASK';
+    const subjectStr = String(d.subject || '');
+    const cleanSubject = subjectStr.includes('-')
+      ? subjectStr.split('-').slice(1).join('-').trim()
+      : subjectStr.trim();
+    const cleanTitle = String(d.title || '').replace(/\s*\(.*?\)\s*$/, '').trim();
+    const dueLabel = Number.isNaN(dueMs) ? String(d.due_date || '') : formatIstShort(dueMs);
+
+    if (isUnopened) {
+      const opensLabel = formatIstShort(opensMs);
+      notYetOpen.push(
+        `• *[${cleanSubject}]* ${cleanTitle}\n  _${typeBadge}_ | Opens: *${opensLabel}* | Due: *${dueLabel}*`
+      );
+      continue;
+    }
+
+    const itemStr = `• *[${cleanSubject}]* ${cleanTitle}\n  _${typeBadge}_ | Due in *${hoursLeft}h* (${dueLabel})`;
+
+    if (hoursLeft <= 24) urgent24.push(itemStr);
+    else if (hoursLeft <= 72) soon72.push(itemStr);
+    else later.push(itemStr);
+  }
+
+  let report = `📊 *Sidus ERP Deadlines Status (${pending.length} Active)*\n`;
+
+  if (urgent24.length > 0) {
+    report += `\n🚨 *CRITICAL (Due in < 24 Hours):*\n${urgent24.join('\n\n')}\n`;
+  }
+  if (soon72.length > 0) {
+    report += `\n⚠️ *UPCOMING (Due in 1-3 Days):*\n${soon72.join('\n\n')}\n`;
+  }
+  if (notYetOpen.length > 0) {
+    report += `\n⏳ *UPCOMING (Not Yet Open):*\n${notYetOpen.join('\n\n')}\n`;
+  }
+  if (later.length > 0) {
+    report += `\n📅 *FUTURE DEADLINES:*\n${later.join('\n\n')}\n`;
+  }
+
+  if (options.tipText) {
+    report += `\n💡 _Tip: ${options.tipText}_`;
+  }
+
+  return report;
+}
+
+/**
  * Sends one-time urgent warning when a FILE UPLOAD deadline is due soon and no matching file exists.
  * Keyed in alerts_sent by (assignment_id, 'MISSING_FILE_WARNING') so it never repeats.
  */
 async function notifyMissingFileWarning(assignment, options = {}) {
+  const nowMs = options.nowMs !== undefined ? options.nowMs : Date.now();
+  const opensAtIso = assignment.opens_at || assignment.opensAt || null;
+  if (opensAtIso) {
+    const opensMs = new Date(opensAtIso).getTime();
+    if (!Number.isNaN(opensMs) && opensMs > nowMs) {
+      return { skipped: true, reason: 'OPENS_IN_FUTURE', opensAt: opensAtIso };
+    }
+  }
+
   const milestoneKey = options.milestoneKey || 'MISSING_FILE_WARNING';
   const alreadyDispatched = await db.hasMilestoneAlertBeenSent(assignment.assignment_id, milestoneKey);
   if (alreadyDispatched) {
@@ -963,6 +1063,8 @@ module.exports = {
   notifyAutoSubmitted,
   notifyMissingFileWarning,
   getDeadlineMilestone,
+  buildDeadlinesStatusReport,
+  formatIstShort,
   sendEmail,
   sendWhatsAppMessage,
   sendWhatsAppDocument,

@@ -374,106 +374,413 @@ function parseCalendarDateString(dateStr) {
 }
 
 /**
- * Extracts all date strings from a row's table cells (td) after stripping "Opens ..." status text,
- * parses opens_at separately if present, and selects the 2nd date column (Due Date) normalized
- * to 23:59:00+05:30 (11:59 PM IST) when no explicit clock time is specified in the Due Date cell.
+ * Formats an epoch timestamp (ms) strictly in IST (UTC+05:30), independent of server OS timezone.
  */
-function parseSidusRowDates(cellTexts = [], rowTitle = '') {
-  const opensRegex = /Opens\s+(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})(?:\s*,?\s*(\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?))?/i;
-  const opensStripRegex = /Opens\s+\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}[^|\n\r]*/gi;
-  const dateRegex = /\b\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}\b/g;
+function formatIstIsoFromMs(ms) {
+  const istOffsetMs = 5.5 * 60 * 60 * 1000;
+  const d = new Date(ms + istOffsetMs);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const min = String(d.getUTCMinutes()).padStart(2, '0');
+  const sec = String(d.getUTCSeconds()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}T${hh}:${min}:${sec}+05:30`;
+}
 
-  let opensAt = null;
-  const dateMatches = [];
+/**
+ * Normalizes any calendar date, ISO date, or datetime value into YYYY-MM-DDTHH:mm:ss+05:30.
+ * Date-only due dates (without explicit clock time) lock strictly to 23:59:59+05:30.
+ */
+function normalizeDateValue(rawVal, { isEndDate = false } = {}) {
+  if (rawVal === null || rawVal === undefined || rawVal === '') return null;
 
-  for (const rawCell of cellTexts) {
-    const cellStr = String(rawCell || '').trim();
+  if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+    return formatIstIsoFromMs(rawVal);
+  }
+  if (rawVal instanceof Date) {
+    const ms = rawVal.getTime();
+    return Number.isNaN(ms) ? null : formatIstIsoFromMs(ms);
+  }
 
-    // Separately capture "Opens <date>, <time>" if present
-    if (!opensAt) {
-      const om = cellStr.match(opensRegex);
-      if (om) {
-        const openYmd = parseCalendarDateString(om[1]);
-        if (openYmd) {
-          let oh = 0;
-          let omin = 0;
-          let osec = 0;
-          if (om[2]) {
-            const tm = om[2].trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
-            if (tm) {
-              oh = parseInt(tm[1], 10);
-              omin = parseInt(tm[2], 10);
-              osec = tm[3] ? parseInt(tm[3], 10) : 0;
-              const ampm = (tm[4] || '').toUpperCase();
-              if (ampm === 'PM' && oh < 12) oh += 12;
-              if (ampm === 'AM' && oh === 12) oh = 0;
-            }
-          }
-          opensAt = `${openYmd}T${String(oh).padStart(2, '0')}:${String(omin).padStart(2, '0')}:${String(osec).padStart(2, '0')}+05:30`;
+  const str = String(rawVal).trim();
+  if (!str) return null;
+
+  // 1. ISO date-only YYYY-MM-DD (no explicit clock time -> lock due_date to 23:59:59+05:30)
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    return isEndDate ? `${str}T23:59:59+05:30` : `${str}T00:00:00+05:30`;
+  }
+
+  // 2. ISO datetime with explicit Z or ±HH:MM timezone offset
+  const tzIsoMatch = str.match(
+    /^(\d{4}-\d{2}-\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})$/i
+  );
+  if (tzIsoMatch) {
+    const ms = Date.parse(str);
+    return Number.isNaN(ms) ? null : formatIstIsoFromMs(ms);
+  }
+
+  // 3. Naive YYYY-MM-DD HH:MM(:SS) without timezone offset -> interpret as IST (+05:30)
+  const naiveIsoMatch = str.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (naiveIsoMatch) {
+    const hh = String(parseInt(naiveIsoMatch[2], 10)).padStart(2, '0');
+    const min = String(parseInt(naiveIsoMatch[3], 10)).padStart(2, '0');
+    const sec = naiveIsoMatch[4] ? String(parseInt(naiveIsoMatch[4], 10)).padStart(2, '0') : '00';
+    return `${naiveIsoMatch[1]}T${hh}:${min}:${sec}+05:30`;
+  }
+
+  // 4. Calendar date with optional clock time: e.g. "9 Dec 2026" or "5 Dec 2026, 05:00 pm"
+  const calMatch = str.match(
+    /(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})(?:\s*,?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?/i
+  );
+  if (calMatch) {
+    const ymd = parseCalendarDateString(calMatch[1]);
+    if (ymd) {
+      if (calMatch[2] !== undefined && calMatch[3] !== undefined) {
+        let hh = parseInt(calMatch[2], 10);
+        const min = parseInt(calMatch[3], 10);
+        const sec = calMatch[4] ? parseInt(calMatch[4], 10) : 0;
+        const ampm = (calMatch[5] || '').toUpperCase();
+        if (ampm === 'PM' && hh < 12) hh += 12;
+        if (ampm === 'AM' && hh === 12) hh = 0;
+        return `${ymd}T${String(hh).padStart(2, '0')}:${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}+05:30`;
+      }
+      return isEndDate ? `${ymd}T23:59:59+05:30` : `${ymd}T00:00:00+05:30`;
+    }
+  }
+
+  // 5. Generic Date.parse fallback for RFC strings
+  const ms = Date.parse(str);
+  return Number.isNaN(ms) ? null : formatIstIsoFromMs(ms);
+}
+
+function normalizeMatchKey(str) {
+  return String(str || '')
+    .replace(/\([^)]*\)\s*$/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '');
+}
+
+/**
+ * Extracts assessment start_date/opens_at and end_date/due_date pairs from intercepted Sidus API JSON payloads.
+ */
+function extractAssessmentDatesFromApiPayload(payload, apiMap = new Map()) {
+  if (!payload || typeof payload !== 'object') return 0;
+
+  let added = 0;
+  const visited = new WeakSet();
+
+  const pickFirstValue = (obj, keys) => {
+    for (const k of keys) {
+      if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') {
+        return obj[k];
+      }
+    }
+    return null;
+  };
+
+  const walk = (node, depth = 0) => {
+    if (!node || typeof node !== 'object' || depth > 8) return;
+    if (visited.has(node)) return;
+    visited.add(node);
+
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+
+    const rawTitle = pickFirstValue(node, [
+      'title',
+      'name',
+      'assessment_name',
+      'assessmentTitle',
+      'assessment_title',
+    ]);
+    const rawExplicitOpens = pickFirstValue(node, [
+      'opens_at',
+      'opensAt',
+      'open_at',
+      'openAt',
+      'available_from',
+      'availableFrom',
+      'open_date',
+      'openDate',
+    ]);
+    const rawStart = pickFirstValue(node, [
+      'start_date',
+      'startDate',
+      'start_at',
+      'startAt',
+    ]);
+    const rawDue = pickFirstValue(node, [
+      'due_date',
+      'dueDate',
+      'due_at',
+      'dueAt',
+      'deadline',
+      'submission_deadline',
+      'submissionDeadline',
+      'end_date',
+      'endDate',
+      'close_at',
+      'closeAt',
+    ]);
+
+    if (rawTitle && (rawDue || rawExplicitOpens || rawStart)) {
+      const opensAt = normalizeDateValue(rawExplicitOpens || rawStart, { isEndDate: false });
+      const startDate = normalizeDateValue(rawStart || rawExplicitOpens, { isEndDate: false });
+      const dueDate = normalizeDateValue(rawDue, { isEndDate: true });
+
+      if (dueDate || opensAt) {
+        const rawSubj = pickFirstValue(node, [
+          'subject_code',
+          'subjectCode',
+          'course_code',
+          'courseCode',
+          'subject',
+          'course',
+        ]);
+        const subjectCode =
+          typeof rawSubj === 'object' && rawSubj
+            ? rawSubj.code || rawSubj.subject_code || rawSubj.name || ''
+            : String(rawSubj || '');
+        const rawId = pickFirstValue(node, ['id', 'assessment_id', 'assessmentId', '_id', 'uuid']);
+
+        const record = {
+          id: rawId ? String(rawId) : null,
+          title: String(rawTitle),
+          subjectCode,
+          opensAt,
+          startDate,
+          dueDate,
+        };
+
+        if (record.id) {
+          apiMap.set(`id:${record.id.toLowerCase()}`, record);
         }
+        const normTitle = normalizeMatchKey(record.title);
+        const normSubj = normalizeMatchKey(record.subjectCode);
+        if (normTitle) {
+          if (normSubj) {
+            apiMap.set(`subj_title:${normSubj}::${normTitle}`, record);
+          }
+          apiMap.set(`title:${normTitle}`, record);
+        }
+        added++;
       }
     }
 
-    // Strip any "Opens ..." substring before extracting Start Date & Due Date columns
-    const cleanedCell = cellStr.replace(opensStripRegex, '').trim();
-    if (!cleanedCell) continue;
+    for (const val of Object.values(node)) {
+      if (val && typeof val === 'object') {
+        walk(val, depth + 1);
+      }
+    }
+  };
 
-    const matches = cleanedCell.match(dateRegex);
-    if (matches) {
-      for (const dateStr of matches) {
-        dateMatches.push({ dateStr, cellStr: cleanedCell });
+  walk(payload, 0);
+  return added;
+}
+
+/**
+ * Looks up intercepted API date metadata for a scraped table row.
+ */
+function lookupApiDatesForRow(apiMap, { title = '', subjectCode = '', subjectName = '', href = '' } = {}) {
+  if (!apiMap || typeof apiMap.get !== 'function' || apiMap.size === 0) return null;
+
+  if (href) {
+    const idParamMatch = String(href).match(/[?&]id=([^&]+)/i) || String(href).match(/\/([a-z0-9_-]{4,})\/?$/i);
+    if (idParamMatch) {
+      const byId = apiMap.get(`id:${idParamMatch[1].toLowerCase()}`);
+      if (byId) return byId;
+    }
+  }
+
+  const normTitle = normalizeMatchKey(title);
+  if (!normTitle) return null;
+
+  const subjCandidates = [subjectCode, subjectName].map(normalizeMatchKey).filter(Boolean);
+  for (const normSubj of subjCandidates) {
+    const bySubjTitle = apiMap.get(`subj_title:${normSubj}::${normTitle}`);
+    if (bySubjTitle) return bySubjTitle;
+  }
+
+  return apiMap.get(`title:${normTitle}`) || null;
+}
+
+/**
+ * Parses a single table cell for a Sidus calendar date + optional clock time.
+ */
+function extractCellDateCandidate(cleanedCell, colIdx) {
+  if (!cleanedCell) return null;
+  const dateRegex = /\b\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}\b/g;
+  const matches = cleanedCell.match(dateRegex);
+  if (!matches || matches.length === 0) return [];
+
+  const candidates = [];
+  for (const dateStr of matches) {
+    const ymd = parseCalendarDateString(dateStr);
+    if (!ymd) continue;
+
+    const escapedDate = dateStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const timeRegex = new RegExp(
+      `${escapedDate}(?:\\s*,?\\s*(\\d{1,2}):(\\d{2})(?::(\\d{2}))?\\s*(AM|PM)?)`,
+      'i'
+    );
+    const timeMatch = cleanedCell.match(timeRegex);
+
+    let isoEnd = `${ymd}T23:59:59+05:30`;
+    let isoStart = `${ymd}T00:00:00+05:30`;
+    if (timeMatch && timeMatch[1] !== undefined && timeMatch[2] !== undefined) {
+      let hh = parseInt(timeMatch[1], 10);
+      const min = parseInt(timeMatch[2], 10);
+      const sec = timeMatch[3] ? parseInt(timeMatch[3], 10) : 0;
+      const ampm = (timeMatch[4] || '').toUpperCase();
+      if (ampm === 'PM' && hh < 12) hh += 12;
+      if (ampm === 'AM' && hh === 12) hh = 0;
+      const explicitIso = `${ymd}T${String(hh).padStart(2, '0')}:${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}+05:30`;
+      isoEnd = explicitIso;
+      isoStart = explicitIso;
+    }
+
+    const msEnd = new Date(isoEnd).getTime();
+    if (!Number.isNaN(msEnd)) {
+      candidates.push({
+        colIdx,
+        dateStr,
+        ymd,
+        cellStr: cleanedCell,
+        isoEnd,
+        isoStart,
+        msEnd,
+      });
+    }
+  }
+  return candidates;
+}
+
+/**
+ * Extracts Start/Opens and Due/End dates from explicit Sidus <td> columns (td[2]=Start, td[3]=Due)
+ * or intercepted API JSON payload, strips "Opens ..." action text, locks date-only due dates
+ * strictly to 23:59:59+05:30 (11:59:59 PM IST), and enforces dueDateMs > opensDateMs.
+ */
+function parseSidusRowDates(cellTexts = [], rowTitle = '', apiDates = null) {
+  const opensRegex = /Opens\s+(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})(?:\s*,?\s*(\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?))?/i;
+  const opensStripRegex = /Opens\s+\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}[^|\n\r]*/gi;
+
+  // 1. Capture explicit "Opens <date>[, <time>]" primarily from action/status columns (td[5]/td[6]), fallback all cells
+  let explicitDomOpens = null;
+  const opensSearchOrder = cellTexts.length >= 6
+    ? [...cellTexts.slice(5), ...cellTexts.slice(0, 5)]
+    : cellTexts;
+
+  for (const rawCell of opensSearchOrder) {
+    const om = String(rawCell || '').trim().match(opensRegex);
+    if (om) {
+      const normalized = normalizeDateValue(`${om[1]}${om[2] ? `, ${om[2]}` : ''}`, { isEndDate: false });
+      if (normalized) {
+        explicitDomOpens = normalized;
+        break;
       }
     }
   }
 
-  if (dateMatches.length < 2) {
+  // 2. Clean every cell by explicitly stripping "Opens ..." substrings
+  const cleanedCells = cellTexts.map((rawCell) =>
+    String(rawCell || '').trim().replace(opensStripRegex, '').trim()
+  );
+
+  // 3. Map explicit column indices (td[2]=Opens/Start Date, td[3]=Due/End Date) on full Sidus rows
+  const isFullSidusRow = cellTexts.length >= 6;
+  const dateColIndices = isFullSidusRow
+    ? cleanedCells.map((_, idx) => idx).filter((idx) => idx >= 2)
+    : cleanedCells.map((_, idx) => idx);
+
+  const columnCandidates = [];
+  const candidatesByCol = new Map();
+
+  for (const colIdx of dateColIndices) {
+    const cands = extractCellDateCandidate(cleanedCells[colIdx], colIdx);
+    if (cands && cands.length > 0) {
+      candidatesByCol.set(colIdx, cands);
+      columnCandidates.push(...cands);
+    }
+  }
+
+  if (columnCandidates.length < 2 && !apiDates?.dueDate) {
     console.warn(
-      `[Browser Scraper] Warning: Row "${rowTitle || 'Untitled'}" has fewer than two dates (found ${dateMatches.length}).`
+      `[Browser Scraper] Warning: Row "${rowTitle || 'Untitled'}" has fewer than two dates (found ${columnCandidates.length}).`
     );
   }
 
-  // Strictly use 1st date as Start Date and 2nd date column as Due Date
-  const startMatch = dateMatches[0] || null;
-  const endMatch = dateMatches.length >= 2 ? dateMatches[1] : dateMatches[0] || null;
+  let startMatch = null;
+  let endMatch = null;
+  if (isFullSidusRow) {
+    startMatch = (candidatesByCol.get(2) && candidatesByCol.get(2)[0]) || columnCandidates[0] || null;
+    endMatch =
+      (candidatesByCol.get(3) && candidatesByCol.get(3)[0]) ||
+      (columnCandidates.length >= 2 ? columnCandidates[1] : columnCandidates[0]) ||
+      null;
+  } else {
+    startMatch = columnCandidates[0] || null;
+    endMatch = (columnCandidates.length >= 2 ? columnCandidates[1] : columnCandidates[0]) || null;
+  }
 
-  if (endMatch) {
-    const ymd = parseCalendarDateString(endMatch.dateStr);
-    if (ymd) {
-      // Preserve explicit clock time ONLY if attached to Due Date itself; otherwise normalize to 23:59:00+05:30 (11:59 PM IST)
-      let hh = 23;
-      let min = 59;
-      let sec = 0;
-      const escapedEndDate = endMatch.dateStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const timeAfterEndRegex = new RegExp(
-        `${escapedEndDate}(?:\\s*,?\\s*(\\d{1,2}):(\\d{2})(?::(\\d{2}))?\\s*(AM|PM)?)`,
-        'i'
-      );
-      const timeMatch = endMatch.cellStr.match(timeAfterEndRegex);
-      if (timeMatch) {
-        hh = parseInt(timeMatch[1], 10);
-        min = parseInt(timeMatch[2], 10);
-        sec = timeMatch[3] ? parseInt(timeMatch[3], 10) : 0;
-        const ampm = (timeMatch[4] || '').toUpperCase();
-        if (ampm === 'PM' && hh < 12) hh += 12;
-        if (ampm === 'AM' && hh === 12) hh = 0;
-      }
+  // 4. Resolve opensAt and base isoDueDate (preferring API JSON payload when available)
+  const resolvedOpensAt =
+    (apiDates && apiDates.opensAt) ||
+    explicitDomOpens ||
+    (apiDates && apiDates.startDate) ||
+    null;
 
-      const hhStr = String(hh).padStart(2, '0');
-      const minStr = String(min).padStart(2, '0');
-      const secStr = String(sec).padStart(2, '0');
-      const normalizedDue = `${ymd}T${hhStr}:${minStr}:${secStr}+05:30`;
-      const parsed = new Date(normalizedDue);
-      if (!Number.isNaN(parsed.getTime())) {
-        return {
-          startDateStr: startMatch ? startMatch.dateStr : '',
-          endDateStr: endMatch.dateStr,
-          dueDateOnly: ymd,
-          isoDueDate: normalizedDue,
-          opensAt,
-          dateCount: dateMatches.length,
-        };
+  let source = 'DOM_TABLE';
+  let isoDueDate = null;
+  let dueDateOnly = '';
+  let endDateStr = endMatch ? endMatch.dateStr : '';
+
+  if (apiDates && apiDates.dueDate) {
+    const normalizedApiDue = normalizeDateValue(apiDates.dueDate, { isEndDate: true });
+    if (normalizedApiDue) {
+      isoDueDate = normalizedApiDue;
+      dueDateOnly = normalizedApiDue.split('T')[0];
+      source = 'API_JSON';
+    }
+  }
+
+  if (!isoDueDate && endMatch) {
+    isoDueDate = endMatch.isoEnd;
+    dueDateOnly = endMatch.ymd;
+  }
+
+  // 5. Hard Date Sanity Invariant: enforce dueDateMs > opensDateMs
+  const opensRefIso = resolvedOpensAt || (startMatch ? startMatch.isoStart : null);
+  if (opensRefIso && isoDueDate && columnCandidates.length > 0) {
+    const opensMs = new Date(opensRefIso).getTime();
+    const dueMs = new Date(isoDueDate).getTime();
+    if (!Number.isNaN(opensMs) && !Number.isNaN(dueMs) && dueMs <= opensMs) {
+      const sortedLatest = [...columnCandidates].sort((a, b) => b.msEnd - a.msEnd);
+      const bestCandidate = sortedLatest.find((c) => c.msEnd > opensMs) || sortedLatest[0];
+      if (bestCandidate && bestCandidate.msEnd > dueMs) {
+        console.warn(
+          `[Browser Scraper] Date sanity guard triggered for "${rowTitle || 'Untitled'}": parsed due_date (${isoDueDate}) <= opens_at (${opensRefIso}); overriding with latest valid column date (${bestCandidate.isoEnd}).`
+        );
+        isoDueDate = bestCandidate.isoEnd;
+        dueDateOnly = bestCandidate.ymd;
+        endDateStr = bestCandidate.dateStr;
       }
     }
+  }
+
+  if (isoDueDate) {
+    return {
+      startDateStr: startMatch ? startMatch.dateStr : '',
+      endDateStr: endDateStr || dueDateOnly,
+      dueDateOnly: dueDateOnly || isoDueDate.split('T')[0],
+      isoDueDate,
+      opensAt: resolvedOpensAt,
+      dateCount: columnCandidates.length,
+      source,
+    };
   }
 
   return {
@@ -481,15 +788,16 @@ function parseSidusRowDates(cellTexts = [], rowTitle = '') {
     endDateStr: '',
     dueDateOnly: '',
     isoDueDate: new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString(),
-    opensAt,
-    dateCount: dateMatches.length,
+    opensAt: resolvedOpensAt,
+    dateCount: columnCandidates.length,
+    source,
   };
 }
 
 /**
  * Helper: Extracts Ongoing rows from the active Sidus assessment table
  */
-async function extractTableRowsOnCurrentTab(page, tabName, url, subjectIdx) {
+async function extractTableRowsOnCurrentTab(page, tabName, url, subjectIdx, apiMap = null) {
   const rows = page.locator('table tbody tr');
   const rowCount = await rows.count();
   const extracted = [];
@@ -529,7 +837,13 @@ async function extractTableRowsOnCurrentTab(page, tabName, url, subjectIdx) {
       const linkEl = actionCell.locator('a').first();
       const href = (await linkEl.count()) > 0 ? await linkEl.getAttribute('href') : null;
 
-      const parsedDates = parseSidusRowDates(allCellTexts, title);
+      const apiDates = lookupApiDatesForRow(apiMap, {
+        title,
+        subjectCode,
+        subjectName,
+        href,
+      });
+      const parsedDates = parseSidusRowDates(allCellTexts, title, apiDates);
       const isoDueDate = parsedDates.isoDueDate;
       const resolvedStart = parsedDates.startDateStr || startText;
       const resolvedEnd = parsedDates.endDateStr || (allCellTexts[3] || '');
@@ -633,6 +947,43 @@ async function scrapeAssignments(customPageOrOptions = null, customUrl = null) {
 
   const url = getPortalUrl(customUrl);
   const scrapedDeadlines = [];
+  const interceptedApiMap = new Map();
+  const pendingApiReads = new Set();
+
+  const responseHandler = (response) => {
+    const readPromise = (async () => {
+      try {
+        const reqUrl = typeof response?.url === 'function' ? response.url() : '';
+        const headers = typeof response?.headers === 'function' ? response.headers() : {};
+        const contentType = String(headers['content-type'] || headers['Content-Type'] || '').toLowerCase();
+        const status = typeof response?.status === 'function' ? response.status() : 200;
+        if (status < 200 || status >= 400) return;
+
+        const looksLikeJson =
+          contentType.includes('application/json') ||
+          contentType.includes('json') ||
+          /\/api\/|assessment|assignment|quiz|journal|course|subject/i.test(reqUrl);
+        if (!looksLikeJson || typeof response?.json !== 'function') return;
+
+        const payload = await response.json().catch(() => null);
+        if (payload) {
+          const captured = extractAssessmentDatesFromApiPayload(payload, interceptedApiMap);
+          if (captured > 0) {
+            console.log(`[Browser Scraper] Intercepted ${captured} assessment date record(s) from API JSON (${reqUrl}).`);
+          }
+        }
+      } catch (_) {
+        // Ignore non-JSON, opaque, or aborted network responses
+      }
+    })();
+
+    pendingApiReads.add(readPromise);
+    readPromise.finally(() => pendingApiReads.delete(readPromise));
+  };
+
+  if (page && typeof page.on === 'function') {
+    page.on('response', responseHandler);
+  }
 
   try {
     console.log(`[Browser Scraper] Navigating to ERP portal at ${url}...`);
@@ -734,7 +1085,10 @@ async function scrapeAssignments(customPageOrOptions = null, customUrl = null) {
           });
           await page.waitForTimeout(600);
 
-          const items = await extractTableRowsOnCurrentTab(page, tabName, url, i);
+          if (pendingApiReads.size > 0) {
+            await Promise.allSettled([...pendingApiReads]);
+          }
+          const items = await extractTableRowsOnCurrentTab(page, tabName, url, i, interceptedApiMap);
           for (const item of items) {
             const upsertRes = await db.upsertDeadline(item);
             item.isNew = upsertRes.isNew;
@@ -782,6 +1136,11 @@ async function scrapeAssignments(customPageOrOptions = null, customUrl = null) {
     console.error(`[Browser Scraper] Failed to scrape deadlines:`, error.message);
     throw error;
   } finally {
+    if (page && typeof page.off === 'function') {
+      page.off('response', responseHandler);
+    } else if (page && typeof page.removeListener === 'function') {
+      page.removeListener('response', responseHandler);
+    }
     if (context) {
       await context.close();
     }
@@ -1060,4 +1419,7 @@ module.exports = {
   parseCalendarDateString,
   parseSidusRowDates,
   extractTableRowsOnCurrentTab,
+  normalizeDateValue,
+  extractAssessmentDatesFromApiPayload,
+  lookupApiDatesForRow,
 };

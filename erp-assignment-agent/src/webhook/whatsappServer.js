@@ -395,51 +395,9 @@ _Send any command or document anytime right here in this chat!_`;
   // Command: STATUS / DEADLINES
   if (lower === 'status' || lower === 'deadlines') {
     const pending = await db.getPendingDeadlines();
-    if (!pending || pending.length === 0) {
-      await notifier.sendWhatsAppMessage({
-        textMessage: '🎉 *All Caught Up!* No pending deadlines found on Sidus ERP.',
-      });
-      return;
-    }
-
-    const urgent24 = [];
-    const soon72 = [];
-    const later = [];
-
-    for (const d of pending) {
-      const hoursLeft = Math.max(
-        0,
-        Math.round((new Date(d.due_date).getTime() - Date.now()) / (1000 * 60 * 60))
-      );
-      const isFileUpload = /FILE UPLOAD/i.test(d.title) || /Type:\s*FILE UPLOAD/i.test(d.description || '');
-      const isJournal = /REFLECTIVE JOURNAL/i.test(d.title);
-      const isQuiz = /QUIZ/i.test(d.title);
-
-      const typeBadge = isFileUpload ? '📎 FILE UPLOAD' : isJournal ? '📝 JOURNAL' : isQuiz ? '❓ QUIZ' : '📌 TASK';
-      const cleanSubject = d.subject.includes('-') ? d.subject.split('-').slice(1).join('-').trim() : d.subject.trim();
-      const cleanTitle = d.title.replace(/\s*\(.*?\)\s*$/, '').trim();
-
-      const itemStr = `• *[${cleanSubject}]* ${cleanTitle}\n  _${typeBadge}_ | Due in *${hoursLeft}h* (${new Date(d.due_date).toLocaleDateString()})`;
-
-      if (hoursLeft <= 24) urgent24.push(itemStr);
-      else if (hoursLeft <= 72) soon72.push(itemStr);
-      else later.push(itemStr);
-    }
-
-    let report = `📊 *Sidus ERP Deadlines Status (${pending.length} Active)*\n`;
-
-    if (urgent24.length > 0) {
-      report += `\n🚨 *CRITICAL (Due in < 24 Hours):*\n${urgent24.join('\n\n')}\n`;
-    }
-    if (soon72.length > 0) {
-      report += `\n⚠️ *UPCOMING (Due in 1-3 Days):*\n${soon72.join('\n\n')}\n`;
-    }
-    if (later.length > 0) {
-      report += `\n📅 *FUTURE DEADLINES:*\n${later.join('\n\n')}\n`;
-    }
-
-    report += `\n💡 _Tip: Reply "draft <subject>" to generate starter drafts._`;
-
+    const report = notifier.buildDeadlinesStatusReport(pending, {
+      tipText: 'Reply "draft <subject>" to generate starter drafts.',
+    });
     await notifier.sendWhatsAppMessage({ textMessage: report });
     return;
   }
