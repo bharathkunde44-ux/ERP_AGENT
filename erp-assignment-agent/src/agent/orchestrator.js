@@ -12,12 +12,24 @@ const db = require('../db/database');
 const scanner = require('../scanner/folderScanner');
 const notifier = require('../notifications/notifier');
 const erp = require('../browser/erpAutomation');
+const driveSync = require('../services/driveSync');
 const {
   SUBJECT_ALIASES,
   normalizeSubjectCodes,
   extractSubjectCodes,
   hasNumberConflict,
+  evaluateStrictFileMatchForAssignment,
+  findStrictMatchingFiles,
 } = require('./assignmentMatcher');
+
+function isFileUploadAssignment(asgt) {
+  if (!asgt) return false;
+  return /FILE UPLOAD/i.test(asgt.title || '') || /Type:\s*FILE UPLOAD/i.test(asgt.description || '');
+}
+
+function createGroqClient(apiKey) {
+  return new Groq({ apiKey });
+}
 
 /**
  * Helper: Logs routine cycle summaries strictly to backend console logs
@@ -108,7 +120,70 @@ async function checkDeadlineMilestonesFromDb() {
 }
 
 /**
- * Tool definitions exposed to the Groq LLM
+ * Deterministically checks ALL active FILE UPLOAD deadlines due within <= 48 hours
+ * (after opens_at) against local college_assignments/ and Google Drive files using
+ * strict subject-code + number/type matching. Dispatches MISSING_FILE_WARNING immediately
+ * for EVERY unmatched subject without relying on LLM tool calls or per-cycle caps.
+ */
+async function processDeterministicMissingFileWarnings({
+  deadlines = [],
+  candidateFiles = [],
+  nowMs = Date.now(),
+}) {
+  const warningActions = [];
+
+  for (const asgt of deadlines) {
+    if (!isFileUploadAssignment(asgt)) {
+      continue;
+    }
+
+    if (isAssignmentOpensInFuture(asgt, nowMs)) {
+      console.log(
+        `  [Skip Future Missing-File Check] [${asgt.subject}] ${asgt.title} opens at ${asgt.opens_at || asgt.opensAt}`
+      );
+      continue;
+    }
+
+    const dueMs = new Date(asgt.due_date).getTime();
+    if (Number.isNaN(dueMs)) continue;
+
+    const hoursUntilDue = (dueMs - nowMs) / (1000 * 60 * 60);
+    if (hoursUntilDue > 48) {
+      continue;
+    }
+
+    const strictMatches = findStrictMatchingFiles(asgt, candidateFiles);
+    if (strictMatches.length > 0) {
+      console.log(
+        `  [Strict Match Found] [${asgt.subject}] ${asgt.title} -> matched "${strictMatches[0].file.filename}" (${strictMatches[0].score}%)`
+      );
+      continue;
+    }
+
+    const alreadyWarned = await db.hasMilestoneAlertBeenSent(asgt.assignment_id, 'MISSING_FILE_WARNING');
+    if (alreadyWarned) {
+      continue;
+    }
+
+    console.log(
+      `  [Missing File Loop] 🚨 No strict subject-matched file for [${asgt.subject}] ${asgt.title} (${hoursUntilDue.toFixed(1)}h left) -> Sending MISSING_FILE_WARNING...`
+    );
+
+    const warnRes = await notifier.notifyMissingFileWarning(asgt, { nowMs });
+    if (warnRes && !warnRes.skipped) {
+      warningActions.push({
+        assignmentId: asgt.assignment_id,
+        action: 'MISSING_FILE_WARNING',
+        subject: asgt.subject,
+      });
+    }
+  }
+
+  return warningActions;
+}
+
+/**
+ * Tool definitions exposed to the Groq LLM (strictly for candidate file verification & submission)
  */
 const AGENT_TOOLS = [
   {
@@ -174,16 +249,21 @@ const AGENT_TOOLS = [
 ];
 
 /**
- * Heuristic matching engine (Strictly enforces Lab/Assignment numbers & notifies urgent online tasks)
+ * Heuristic matching engine (Strictly enforces Subject Code + Number/Type & notifies urgent online tasks)
  */
-async function runHeuristicDecisionEngine({ deadlines, localFiles, dryRun = false }) {
-  console.log('\n[Agent Brain] Running strict number-aware matching engine...');
+async function runHeuristicDecisionEngine({
+  deadlines,
+  localFiles,
+  candidateFiles = null,
+  dryRun = false,
+  skipMissingFileWarnings = false,
+}) {
+  console.log('\n[Agent Brain] Running strict subject-code + number-aware matching engine...');
   const results = [];
-  let warningsSentCount = 0;
+  const allCandidates = candidateFiles || localFiles || [];
 
   for (const asgt of deadlines) {
-    const isFileUpload =
-      /FILE UPLOAD/i.test(asgt.title) || /Type:\s*FILE UPLOAD/i.test(asgt.description || '');
+    const isFileUpload = isFileUploadAssignment(asgt);
 
     const hoursUntilDue = Math.max(
       0,
@@ -224,92 +304,20 @@ async function runHeuristicDecisionEngine({ deadlines, localFiles, dryRun = fals
     console.log(`Evaluating FILE UPLOAD: [${asgt.subject}] ${asgt.title}`);
     console.log(`Due Date: ${new Date(asgt.due_date).toLocaleString()} (${hoursUntilDue.toFixed(1)}h left)`);
 
-    let bestMatch = null;
-    let highestScore = 0;
-    let matchReason = '';
+    // Strictly evaluate candidate files (local + Drive) by subject code + number + type
+    const strictLocalMatches = findStrictMatchingFiles(asgt, localFiles);
+    const bestStrictLocal = strictLocalMatches.length > 0 ? strictLocalMatches[0] : null;
+    const anyStrictCandidate = bestStrictLocal || (findStrictMatchingFiles(asgt, allCandidates)[0] || null);
 
-    const subjectCode = asgt.subject.split(' - ')[0].trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-    const aliasKeywords = SUBJECT_ALIASES[subjectCode] || [];
-
-    const subjectClean = asgt.subject.toLowerCase().replace(/[^a-z0-9 ]/g, ' ');
-    const titleClean = asgt.title.replace(/\s*\(.*?\)\s*$/, '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ');
-    const subjectTokens = [...new Set([...subjectClean.split(/\s+/).filter((t) => t.length > 2), ...aliasKeywords])];
-    const titleTokens = titleClean.split(/\s+/).filter((t) => t.length > 2);
-
-    const asgtCodes = extractSubjectCodes(`${asgt.subject} ${asgt.assignment_id || asgt.assignmentId}`);
-
-    for (const file of localFiles) {
-      const normFileName = normalizeSubjectCodes(file.filename);
-      const detectedCodes = extractSubjectCodes(file.filename);
-
-      // Strict Subject-Code Conflict Guard
-      if (detectedCodes.length > 0 && !asgtCodes.some((c) => detectedCodes.includes(c))) {
-        continue;
-      }
-
-      if (hasNumberConflict(asgt.title, normFileName)) {
-        continue;
-      }
-
-      let score = 0;
-      const reasons = [];
-      let hasSubjectMatch = false;
-
-      const fnameLower = normFileName.toLowerCase();
-      const textLower = normalizeSubjectCodes(file.extractedText || '').toLowerCase();
-
-      for (const token of subjectTokens) {
-        if (fnameLower.includes(token)) {
-          score += 40;
-          hasSubjectMatch = true;
-          reasons.push(`filename matches subject '${token}'`);
-          break;
-        }
-      }
-
-      for (const token of subjectTokens) {
-        if (textLower.includes(token)) {
-          score += 20;
-          hasSubjectMatch = true;
-          reasons.push(`document text matches subject '${token}'`);
-          break;
-        }
-      }
-
-      // Require Subject Match: Never match on lab number alone
-      if (!hasSubjectMatch) {
-        continue;
-      }
-
-      for (const token of titleTokens) {
-        if (fnameLower.includes(token)) {
-          score += 20;
-          reasons.push(`filename contains '${token}'`);
-          break;
-        }
-      }
-
-      const titleNums = titleClean.match(/\d+/g);
-      if (titleNums && fnameLower.includes(titleNums[titleNums.length - 1])) {
-        score += 20;
-        reasons.push(`exact number match #${titleNums[titleNums.length - 1]}`);
-      }
-
-      const finalScore = Math.min(98, score);
-      console.log(`  - Valid Candidate: "${file.filename}" -> Score: ${finalScore}%`);
-
-      if (finalScore > highestScore) {
-        highestScore = finalScore;
-        bestMatch = file;
-        matchReason = reasons.join('; ');
-      }
-    }
+    const bestMatch = bestStrictLocal ? bestStrictLocal.file : null;
+    const highestScore = bestStrictLocal ? bestStrictLocal.score : 0;
+    const matchReason = bestStrictLocal ? bestStrictLocal.reason : '';
 
     const isConfident = highestScore >= config.agent.confidenceThreshold;
     const isWithinSubmissionWindow = hoursUntilDue <= config.agent.hoursBeforeDeadlineToSubmit;
 
     if (isConfident && bestMatch) {
-      console.log(`  => Confident Match Found: "${bestMatch.filename}" (${highestScore}%)`);
+      console.log(`  => Confident Strict Match Found: "${bestMatch.filename}" (${highestScore}%)`);
       console.log(`  => Reasoning: ${matchReason}`);
 
       if (isWithinSubmissionWindow) {
@@ -346,15 +354,14 @@ async function runHeuristicDecisionEngine({ deadlines, localFiles, dryRun = fals
         console.log(`  => ACTION: File ready, waiting for submission window (<= ${config.agent.hoursBeforeDeadlineToSubmit}h).`);
       }
     } else {
-      console.log(`  => No matching file with required assignment number in folder.`);
+      console.log(`  => No strict subject-matched local file ready for auto-submission.`);
       let warningSent = false;
-      if (hoursUntilDue <= 48 && warningsSentCount < 3) {
+      if (!skipMissingFileWarnings && !anyStrictCandidate && !isAssignmentOpensInFuture(asgt) && hoursUntilDue <= 48) {
         const alreadyWarned = await db.hasMilestoneAlertBeenSent(asgt.assignment_id, 'MISSING_FILE_WARNING');
         if (!alreadyWarned) {
           console.log(`  => ACTION: Urgent FILE UPLOAD due in ${hoursUntilDue.toFixed(1)}h! Sending one-time missing file warning.`);
           const warnRes = await notifier.notifyMissingFileWarning(asgt);
           if (warnRes && !warnRes.skipped) {
-            warningsSentCount++;
             warningSent = true;
           }
         }
@@ -464,14 +471,52 @@ async function runAgentCycle(options = {}) {
     return { status: 'NO_PENDING_ASSIGNMENTS' };
   }
 
-  // 3. Scan local assignments folder
+  // 3. Scan local assignments folder + list Google Drive candidate files
   console.log(`[Agent Brain] Scanning local folder: ${config.paths.collegeAssignments}...`);
   const localFiles = await scanner.scanAssignmentsFolder();
   console.log(`[Agent Brain] Scanned ${localFiles.length} assignment document(s) (.pdf / .docx).`);
 
-  // 4. Filter down to FILE UPLOAD assignments for Groq evaluation
+  let driveFiles = [];
+  try {
+    const driveList = await driveSync.listGoogleDriveFiles();
+    if (driveList && Array.isArray(driveList.files)) {
+      driveFiles = driveList.files;
+    }
+  } catch (driveErr) {
+    console.warn(`[Agent Brain] Note: Could not list Google Drive files (${driveErr.message}).`);
+  }
+
+  const seenNames = new Set(localFiles.map((f) => String(f.filename || '').toLowerCase()));
+  const allCandidateFiles = [
+    ...localFiles.map((f) => ({ ...f, source: 'local' })),
+    ...driveFiles
+      .filter((df) => df && df.name && !seenNames.has(String(df.name).toLowerCase()))
+      .map((df) => ({
+        filename: df.name,
+        filepath: null,
+        driveFileId: df.id,
+        extractedText: '',
+        textSnippet: '',
+        source: 'google_drive',
+      })),
+  ];
+
+  if (driveFiles.length > 0) {
+    console.log(`[Agent Brain] Detected ${driveFiles.length} document(s) in Google Drive shared folder.`);
+  }
+
+  // 4. Deterministic MISSING_FILE_WARNING Loop across ALL FILE UPLOAD deadlines <= 48h (never delegated to LLM)
+  console.log('\n[Agent Brain] Running deterministic missing-file check across all FILE UPLOAD deadlines (<= 48h)...');
+  const missingFileActions = await processDeterministicMissingFileWarnings({
+    deadlines: pendingDeadlines,
+    candidateFiles: allCandidateFiles,
+  });
+
+  const executedActions = [...eventActions, ...missingFileActions];
+
+  // Filter down to open FILE UPLOAD assignments eligible for file verification/submission
   const fileUploadDeadlines = pendingDeadlines
-    .filter((d) => /FILE UPLOAD/i.test(d.title) || /Type:\s*FILE UPLOAD/i.test(d.description || ''))
+    .filter((d) => isFileUploadAssignment(d) && !isAssignmentOpensInFuture(d))
     .map((d) => ({
       assignment_id: d.assignment_id,
       subject: d.subject,
@@ -480,26 +525,54 @@ async function runAgentCycle(options = {}) {
       hours_left: Math.round((new Date(d.due_date).getTime() - Date.now()) / (1000 * 60 * 60)),
     }));
 
-  const compactFiles = localFiles.map((f) => ({
+  // 5. Keep Groq LLM strictly for file-to-assignment verification & auto-submission when candidate files exist
+  const hasCandidateFiles = allCandidateFiles.length > 0;
+  const hasGroqKey = Boolean(config.groq.apiKey && config.groq.apiKey !== 'gsk_your_groq_api_key_here');
+
+  if (!hasCandidateFiles || fileUploadDeadlines.length === 0) {
+    console.log(
+      `[Agent Brain] ${!hasCandidateFiles ? 'Zero candidate files in college_assignments/ or Google Drive' : 'No open FILE UPLOAD deadlines'}. Skipping Groq LLM (reserved for file verification & submission).`
+    );
+
+    const remainingPending = await db.getPendingDeadlines();
+    const milestoneAlerts = await checkAndNotifyDeadlineMilestones(remainingPending);
+    if (milestoneAlerts > 0) {
+      executedActions.push({ action: 'DEADLINE_MILESTONE_ALERTS', count: milestoneAlerts });
+    }
+
+    logCycleSummary({
+      pendingCount: pendingDeadlines.length,
+      executedActions,
+    });
+    await db.recordAuditLog('CYCLE_END', { engine: 'DETERMINISTIC_NO_FILES', groqInvoked: false, executedActions });
+    return {
+      status: 'COMPLETED',
+      engine: 'DETERMINISTIC_NO_FILES',
+      groqInvoked: false,
+      executedActions,
+    };
+  }
+
+  const compactFiles = allCandidateFiles.map((f) => ({
     filename: f.filename,
     filepath: f.filepath,
+    source: f.source,
     snippet: (f.textSnippet || '').slice(0, 80),
   }));
-
-  const hasGroqKey = Boolean(config.groq.apiKey && config.groq.apiKey !== 'gsk_your_groq_api_key_here');
 
   if (!hasGroqKey) {
     const results = await runHeuristicDecisionEngine({
       deadlines: pendingDeadlines,
       localFiles,
+      candidateFiles: allCandidateFiles,
       dryRun,
+      skipMissingFileWarnings: true,
     });
     const heuristicActions = [
-      ...eventActions,
+      ...executedActions,
       ...results.filter(
         (r) =>
           r.action === 'AUTO_SUBMIT' ||
-          r.action === 'MISSING_FILE_WARNING' ||
           r.action === 'ONLINE_REMINDER_SENT'
       ),
     ];
@@ -507,37 +580,44 @@ async function runAgentCycle(options = {}) {
       pendingCount: pendingDeadlines.length,
       executedActions: heuristicActions,
     });
-    return { status: 'COMPLETED', engine: 'HEURISTIC', results, executedActions: heuristicActions };
+    await db.recordAuditLog('CYCLE_END', { engine: 'HEURISTIC', groqInvoked: false, executedActions: heuristicActions });
+    return {
+      status: 'COMPLETED',
+      engine: 'HEURISTIC',
+      groqInvoked: false,
+      results,
+      executedActions: heuristicActions,
+    };
   }
 
-  // 5. Single-Turn Ultra-Compact Groq Brain
+  // 6. Single-Turn Ultra-Compact Groq Brain (strictly for candidate file verification & auto-submission)
   console.log(`[Agent Brain] Initializing Groq Brain with model: ${config.groq.model}`);
-  const groq = new Groq({ apiKey: config.groq.apiKey });
+  const groq = options.groqClient || module.exports.createGroqClient(config.groq.apiKey);
 
-  const compactSystemPrompt = `You are an Autonomous College ERP Agent.
+  const compactSystemPrompt = `You are an Autonomous College ERP File Verification Agent.
 RULES:
-1. Match pending 'FILE UPLOAD' assignments to local files.
-2. STRICT NUMBER RULE: An assignment with a number (e.g. "Lab Report 4" or "Lab Report 5") MUST ONLY match a file containing that EXACT SAME number ("4" or "5"). NEVER match Lab 1, Lab 2, or Lab 3 files to Lab Report 4 or 5!
-3. Subject aliases: CS210 = BACKEND, DS201 = FDS, CS209 = DSA or ADS, MA113 = MATH.
-4. If an exact subject + number match has confidence >= ${config.agent.confidenceThreshold}% and hours_left <= ${config.agent.hoursBeforeDeadlineToSubmit}, call 'submit_assignment_file'.
-5. For FILE UPLOAD items with NO matching numbered file and hours_left <= 48, call 'send_student_notification' with 'MISSING_FILE_WARNING' (max 3 warnings).`;
+1. Verify open 'FILE UPLOAD' assignments against candidate files for auto-submission ONLY.
+2. STRICT SUBJECT + NUMBER + TYPE RULE: A candidate file MUST contain the exact Subject Code (e.g. CS210, DS201, MA113, EC201, APT), matching assignment number (e.g. "5" for "Lab Report 5"), and compatible type. NEVER match generic filenames like "Assignment_1.pdf" or wrong-subject files like CS_209 to CS210!
+3. Subject aliases: CS210 = BACKEND, DS201 = FDS, CS209 = DSA/ADS, MA113 = MATH, EC201 = ENGLISH, APT = APTITUDE.
+4. Only when confidence >= ${config.agent.confidenceThreshold}% and hours_left <= ${config.agent.hoursBeforeDeadlineToSubmit} for a local file with a valid filepath, call 'submit_assignment_file'.
+5. NEVER handle missing-file warnings; missing-file alerts are already sent deterministically.`;
 
   const messages = [
     { role: 'system', content: compactSystemPrompt },
     {
       role: 'user',
-      content: `Pending FILE UPLOAD Deadlines:\n${JSON.stringify(fileUploadDeadlines)}\n\nLocal Folder Files:\n${JSON.stringify(compactFiles)}\n\nEvaluate and call necessary tools now.`,
+      content: `Open FILE UPLOAD Deadlines:\n${JSON.stringify(fileUploadDeadlines)}\n\nCandidate Files (Local + Google Drive):\n${JSON.stringify(compactFiles)}\n\nVerify strict matches and call submit_assignment_file only if confident and eligible.`,
     },
   ];
 
-  const executedActions = [...eventActions];
+  const verificationTools = AGENT_TOOLS.filter((t) => t.function.name === 'submit_assignment_file');
 
   try {
-    console.log(`\n[Groq LLM] Evaluating ${fileUploadDeadlines.length} FILE UPLOAD deadlines against ${compactFiles.length} local files...`);
+    console.log(`\n[Groq LLM] Verifying ${fileUploadDeadlines.length} FILE UPLOAD deadlines against ${compactFiles.length} candidate file(s)...`);
     const response = await groq.chat.completions.create({
       model: config.groq.model,
       messages,
-      tools: AGENT_TOOLS,
+      tools: verificationTools,
       tool_choice: 'auto',
       temperature: 0.1,
     });
@@ -555,13 +635,38 @@ RULES:
         console.log(`[LLM Tool Call] ${funcName}(${JSON.stringify(args)})`);
 
         if (funcName === 'submit_assignment_file') {
-          const asgt = await db.getDeadlineById(args.assignment_id);
-          if (!asgt) continue;
+          if (!args.filepath) {
+            console.warn('[Brain Safety Guard] Ignored LLM submit call without local filepath.');
+            continue;
+          }
 
-          if (hasNumberConflict(asgt.title, path.basename(args.filepath))) {
+          const asgt = await db.getDeadlineById(args.assignment_id);
+          if (!asgt || isAssignmentOpensInFuture(asgt)) continue;
+
+          const baseName = path.basename(args.filepath);
+          const strictCheck = evaluateStrictFileMatchForAssignment(asgt, {
+            filename: baseName,
+            filepath: args.filepath,
+          });
+          if (!strictCheck.matched || hasNumberConflict(asgt.title, baseName)) {
             console.warn(
-              `[Brain Safety Guard] Blocked LLM from matching "${path.basename(args.filepath)}" to "${asgt.title}" (Number mismatch!)`
+              `[Brain Safety Guard] Blocked LLM from matching "${baseName}" to "${asgt.title}" (${strictCheck.reason || 'Number/Subject mismatch!'})`
             );
+            continue;
+          }
+
+          if (Number(args.confidence_score || 0) < config.agent.confidenceThreshold) {
+            console.log(
+              `[Brain Verification] Confidence ${args.confidence_score}% below threshold ${config.agent.confidenceThreshold}% for "${baseName}". Queuing approval instead of auto-submitting.`
+            );
+            await db.savePendingApproval({
+              filePath: args.filepath,
+              fileName: baseName,
+              assignmentId: args.assignment_id,
+              subject: asgt.subject,
+              title: asgt.title,
+              source: 'Agent Verification',
+            });
             continue;
           }
 
@@ -584,23 +689,6 @@ RULES:
             );
             executedActions.push({ action: 'SUBMISSION', assignmentId: args.assignment_id });
           }
-        } else if (funcName === 'send_student_notification') {
-          const asgt = await db.getDeadlineById(args.assignment_id);
-          if (!asgt) continue;
-
-          let notifyRes = null;
-          if (args.alert_type === 'MISSING_FILE_WARNING') {
-            notifyRes = await notifier.notifyMissingFileWarning(asgt);
-          } else {
-            const matchedFile = args.matching_filename ? { filename: args.matching_filename } : null;
-            const milestone = notifier.getDeadlineMilestone(asgt.due_date);
-            notifyRes = await notifier.notifyUpcomingDeadline(asgt, matchedFile, {
-              milestoneKey: milestone?.key || 'DUE_24H',
-            });
-          }
-          if (notifyRes && !notifyRes.skipped) {
-            executedActions.push({ action: 'NOTIFICATION', assignmentId: args.assignment_id });
-          }
         }
       }
     }
@@ -619,18 +707,19 @@ RULES:
     });
   } catch (err) {
     console.error(`[Groq LLM Error] API request failed: ${err.message}`);
-    console.log('[Agent Brain] Falling back to strict number-aware heuristic engine...');
+    console.log('[Agent Brain] Falling back to strict subject-code heuristic engine...');
     const results = await runHeuristicDecisionEngine({
       deadlines: pendingDeadlines,
       localFiles,
+      candidateFiles: allCandidateFiles,
       dryRun,
+      skipMissingFileWarnings: true,
     });
     const fallbackActions = [
-      ...eventActions,
+      ...executedActions,
       ...results.filter(
         (r) =>
           r.action === 'AUTO_SUBMIT' ||
-          r.action === 'MISSING_FILE_WARNING' ||
           r.action === 'ONLINE_REMINDER_SENT'
       ),
     ];
@@ -638,11 +727,16 @@ RULES:
       pendingCount: pendingDeadlines.length,
       executedActions: fallbackActions,
     });
-    return { status: 'COMPLETED_WITH_FALLBACK', results, executedActions: fallbackActions };
+    return {
+      status: 'COMPLETED_WITH_FALLBACK',
+      groqInvoked: true,
+      results,
+      executedActions: fallbackActions,
+    };
   }
 
   await db.recordAuditLog('CYCLE_END', { executedActions });
-  return { status: 'COMPLETED', executedActions };
+  return { status: 'COMPLETED', groqInvoked: true, executedActions };
   } finally {
     isCycleRunning = false;
   }
@@ -651,8 +745,11 @@ RULES:
 module.exports = {
   runAgentCycle,
   runHeuristicDecisionEngine,
+  processDeterministicMissingFileWarnings,
   checkAndNotifyDeadlineMilestones,
   checkDeadlineMilestonesFromDb,
   isAssignmentOpensInFuture,
+  isFileUploadAssignment,
+  createGroqClient,
   logCycleSummary,
 };

@@ -25,6 +25,39 @@ function sanitizeFileName(name) {
 }
 
 /**
+ * Lists .pdf and .docx files currently in the configured Google Drive shared folder
+ * without downloading them or failing if Drive credentials are unconfigured.
+ */
+async function listGoogleDriveFiles() {
+  const apiKey = (config.googleDrive?.apiKey || process.env.GOOGLE_DRIVE_API_KEY || '').trim();
+  const folderId = (config.googleDrive?.folderId || process.env.GOOGLE_DRIVE_FOLDER_ID || '').trim();
+
+  if (!apiKey || !folderId) {
+    return { files: [], skipped: true };
+  }
+
+  const listUrl = 'https://www.googleapis.com/drive/v3/files';
+  const query = `'${folderId}' in parents and trashed = false and (mimeType = 'application/pdf' or mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' or name contains '.pdf' or name contains '.docx')`;
+
+  const response = await axios.get(listUrl, {
+    params: {
+      key: apiKey,
+      q: query,
+      fields: 'files(id, name, mimeType, size, modifiedTime)',
+      pageSize: 50,
+    },
+    timeout: 20000,
+  });
+
+  const files = (response.data?.files || []).filter((f) => {
+    const ext = path.extname(f.name || '').toLowerCase();
+    return ext === '.pdf' || ext === '.docx';
+  });
+
+  return { files, skipped: false, apiKey, folderId };
+}
+
+/**
  * Syncs new files from the configured Google Drive shared folder
  */
 async function syncGoogleDriveFiles() {
@@ -54,30 +87,14 @@ async function syncGoogleDriveFiles() {
 
   try {
     // 1. List files in folder via Google Drive v3 REST API
-    const listUrl = 'https://www.googleapis.com/drive/v3/files';
-    const query = `'${folderId}' in parents and trashed = false and (mimeType = 'application/pdf' or mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' or name contains '.pdf' or name contains '.docx')`;
-
-    const response = await axios.get(listUrl, {
-      params: {
-        key: apiKey,
-        q: query,
-        fields: 'files(id, name, mimeType, size, modifiedTime)',
-        pageSize: 50,
-      },
-      timeout: 20000,
-    });
-
-    const files = response.data?.files || [];
+    const listRes = await listGoogleDriveFiles();
+    const files = listRes.files || [];
     console.log(`[Google Drive Sync] Found ${files.length} document(s) in shared Drive folder.`);
 
     for (const file of files) {
       const fileId = file.id;
       const fileName = file.name;
       const ext = path.extname(fileName).toLowerCase();
-
-      if (ext !== '.pdf' && ext !== '.docx') {
-        continue;
-      }
 
       // Check if file has already been processed in SQLite
       const alreadyProcessed = await db.isDriveFileProcessed(fileId);
@@ -184,5 +201,6 @@ async function syncGoogleDriveFiles() {
 }
 
 module.exports = {
+  listGoogleDriveFiles,
   syncGoogleDriveFiles,
 };

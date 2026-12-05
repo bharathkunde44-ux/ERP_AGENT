@@ -15,53 +15,253 @@ const SUBJECT_ALIASES = {
   ma113: ['ma113', 'math', 'linear algebra'],
   re102: ['re102', 'research', 'ethics'],
   ec201: ['ec201', 'english'],
+  apt: ['apt', 'aptitude', 'quantitative aptitude', 'reasoning'],
 };
 
+const KNOWN_SHORT_SUBJECT_CODES = ['APT'];
+
+const GENERIC_NON_CODE_WORDS = new Set([
+  'LAB', 'QUIZ', 'TASK', 'FILE', 'PDF', 'DOC', 'DOCX', 'THE', 'AND', 'FOR',
+  'MODULE', 'REPORT', 'PROJECT', 'JOURNAL', 'ASSIGNMENT', 'ASGT', 'HOMEWORK',
+  'UNKNOWN', 'SUBJECT', 'UPLOAD', 'FINAL', 'DRAFT', 'NOTES', 'SLIDES',
+]);
+
 /**
- * Normalizes subject code patterns in text (e.g., "CS_209", "cs 209", "CS-209" -> "CS209")
- * Supports standard course codes: 2 to 4 letters followed by optional space/hyphen/underscore and 3 digits.
+ * Normalizes subject code patterns in text (e.g., "CS_209", "cs 209", "CS-209" -> "CS209", "apt" -> "APT")
+ * Supports standard course codes: 2 to 4 letters followed by optional space/hyphen/underscore and 3 digits,
+ * plus known standalone non-numeric subject codes like APT.
  */
 function normalizeSubjectCodes(text) {
   if (!text) return '';
-  return text.replace(
+  let out = String(text).replace(
     /(?:^|([^A-Za-z0-9]))([A-Za-z]{2,4})[\s_-]?(\d{3})(?=$|[^A-Za-z0-9])/gi,
     (m, p0, p1, p2) => (p0 || '') + p1.toUpperCase() + p2
   );
+  for (const shortCode of KNOWN_SHORT_SUBJECT_CODES) {
+    const shortRegex = new RegExp(`(?:^|([^A-Za-z0-9]))(${shortCode})(?=$|[^A-Za-z0-9])`, 'gi');
+    out = out.replace(shortRegex, (m, p0, p1) => (p0 || '') + p1.toUpperCase());
+  }
+  return out;
 }
 
 /**
  * Extracts all unique uppercase normalized subject codes from a string
- * (e.g., "CS_209_LAB_5.pdf" -> ["CS209"])
+ * (e.g., "CS_209_LAB_5.pdf" -> ["CS209"], "APT_Assignment_1.pdf" -> ["APT"])
  */
-function extractSubjectCodes(text) {
+function extractSubjectCodes(text, extraTargetCodes = []) {
   if (!text) return [];
+  const str = String(text);
   const regex = /(?:^|[^A-Za-z0-9])([A-Za-z]{2,4})[\s_-]?(\d{3})(?=$|[^A-Za-z0-9])/gi;
   const codes = new Set();
   let match;
-  while ((match = regex.exec(text)) !== null) {
+  while ((match = regex.exec(str)) !== null) {
     const prefix = match[1].toUpperCase();
     const num = match[2];
     codes.add(`${prefix}${num}`);
   }
+
+  const shortCandidates = new Set([...KNOWN_SHORT_SUBJECT_CODES]);
+  for (const c of extraTargetCodes) {
+    const clean = String(c || '').trim().toUpperCase();
+    if (clean && !GENERIC_NON_CODE_WORDS.has(clean) && /^[A-Z0-9]{2,8}$/.test(clean)) {
+      shortCandidates.add(clean);
+    }
+  }
+  for (const shortCode of shortCandidates) {
+    const shortRegex = new RegExp(`(?:^|[^A-Za-z0-9])${shortCode}(?=$|[^A-Za-z0-9])`, 'i');
+    if (shortRegex.test(str)) {
+      codes.add(shortCode);
+    }
+  }
+
   return Array.from(codes);
 }
 
 /**
- * Checks if candidate text has a conflicting number with the required assignment number
+ * Extracts normalized subject codes expected by an assignment record
+ * (e.g. "CS210 - Backend..." -> ["CS210"], "APT - Quantitative Aptitude" -> ["APT"])
  */
-function hasNumberConflict(assignmentTitle, textToSearch) {
-  const cleanTitle = assignmentTitle.replace(/\s*\(.*?\)\s*$/, '').trim();
+function extractAssignmentSubjectCodes(assignment) {
+  if (!assignment) return [];
+  const rawSubject = String(assignment.subject || '');
+  const rawId = String(assignment.assignment_id || assignment.assignmentId || '');
+  const codes = new Set(extractSubjectCodes(`${rawSubject} ${rawId}`));
+
+  const prefix = rawSubject.split(/\s*-\s*/)[0].trim().toUpperCase();
+  if (
+    prefix &&
+    /^[A-Z]{2,6}(?:\d{2,4})?$/.test(prefix) &&
+    !GENERIC_NON_CODE_WORDS.has(prefix)
+  ) {
+    codes.add(normalizeSubjectCodes(prefix));
+  }
+
+  return Array.from(codes);
+}
+
+/**
+ * Strips normalized subject codes before scanning for assignment/lab sequence numbers
+ * so numbers inside course codes (e.g. 210 in CS210) never masquerade as task numbers.
+ */
+function extractTaskNumbers(text, subjectCodes = []) {
+  let stripped = normalizeSubjectCodes(text || '');
+  stripped = stripped.replace(/\b[A-Z]{2,4}\d{3}\b/gi, ' ');
+  for (const c of subjectCodes) {
+    const esc = String(c || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (esc) {
+      stripped = stripped.replace(new RegExp(esc, 'gi'), ' ');
+    }
+  }
+  return stripped.match(/\d+/g) || [];
+}
+
+/**
+ * Checks if candidate text has a conflicting or missing number relative to the required assignment number
+ */
+function hasNumberConflict(assignmentTitle, textToSearch, subjectCodes = []) {
+  const cleanTitle = String(assignmentTitle || '').replace(/\s*\(.*?\)\s*$/, '').trim();
   const titleNums = cleanTitle.match(/\d+/g);
   if (!titleNums || titleNums.length === 0) return false;
 
   const requiredNum = titleNums[titleNums.length - 1];
-  const fileNums = textToSearch.match(/\d+/g);
+  const fileNums = extractTaskNumbers(textToSearch, subjectCodes);
 
-  // If the file/caption explicitly contains numbers, but does NOT include the required number, it's a conflict
-  if (fileNums && fileNums.length > 0 && !fileNums.includes(requiredNum)) {
+  // Reject if candidate has conflicting numbers OR lacks the required number altogether
+  if (fileNums.length > 0 && !fileNums.includes(requiredNum)) {
     return true;
   }
   return false;
+}
+
+/**
+ * Extracts normalized task category tokens (handles glued numbers like "lab5" or "assignment1")
+ */
+function extractTaskCategories(text) {
+  const norm = String(text || '').replace(/[_-]+/g, ' ').toLowerCase();
+  const cats = new Set();
+  if (/(?:^|[^a-z])(lab|practical|experiment)(?=\d|[^a-z]|$)/i.test(norm)) cats.add('lab');
+  if (/(?:^|[^a-z])(assignment|asgt|homework|hw|worksheet)(?=\d|[^a-z]|$)/i.test(norm)) cats.add('assignment');
+  if (/(?:^|[^a-z])(project|capstone)(?=\d|[^a-z]|$)/i.test(norm)) cats.add('project');
+  if (/(?:^|[^a-z])(quiz|test)(?=\d|[^a-z]|$)/i.test(norm)) cats.add('quiz');
+  if (/(?:^|[^a-z])(journal|reflective|reflection)(?=\d|[^a-z]|$)/i.test(norm)) cats.add('journal');
+  if (/(?:^|[^a-z])(case\s*study)(?=\d|[^a-z]|$)/i.test(norm)) cats.add('case_study');
+  return Array.from(cats);
+}
+
+/**
+ * Returns true if candidate file mentions a different assessment category or non-submission document keyword
+ */
+function hasTypeConflict(assignmentTitle, candidateText) {
+  const cleanTitle = String(assignmentTitle || '').replace(/\s*\(.*?\)\s*$/g, '').trim();
+  const normCandidate = String(candidateText || '').replace(/[_-]+/g, ' ').toLowerCase();
+
+  // Never match study materials / lecture notes / syllabi as a completed upload
+  if (/(?:^|[^a-z])(notes|slides|lecture|syllabus|handout|draft)(?=\d|[^a-z]|$)/i.test(normCandidate)) {
+    return true;
+  }
+
+  const titleCats = extractTaskCategories(cleanTitle);
+  const fileCats = extractTaskCategories(normCandidate);
+  if (titleCats.length > 0 && fileCats.length > 0) {
+    const overlaps = fileCats.some((fc) => titleCats.includes(fc));
+    if (!overlaps) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strict deterministic verification: requires an explicit subject-code match (CS210, DS201, MA113,
+ * EC201, APT, etc.) PLUS assignment number and compatible type/category.
+ * Never allows a generic filename like "Assignment_1.pdf" to match across subjects.
+ */
+function evaluateStrictFileMatchForAssignment(assignment, candidateFile = {}) {
+  const fileName = candidateFile.filename || candidateFile.name || '';
+  const caption = candidateFile.caption || '';
+  const combinedHeader = `${caption} ${fileName}`.trim();
+  if (!combinedHeader) {
+    return { matched: false, score: 0, reason: 'Empty filename/caption' };
+  }
+
+  const asgtCodes = extractAssignmentSubjectCodes(assignment);
+  const detectedCodes = extractSubjectCodes(combinedHeader, asgtCodes);
+
+  // 1. Must detect subject code cleanly and MUST match this assignment's subject code
+  if (asgtCodes.length > 0) {
+    const matchedCode = asgtCodes.find((c) => detectedCodes.includes(c));
+    if (!matchedCode) {
+      return {
+        matched: false,
+        score: 0,
+        reason: `No strict subject code match for [${asgtCodes.join(', ')}] in "${fileName}"`,
+      };
+    }
+    const conflictingCode = detectedCodes.find((c) => !asgtCodes.includes(c));
+    if (conflictingCode) {
+      return {
+        matched: false,
+        score: 0,
+        reason: `Conflicting subject code "${conflictingCode}" in "${fileName}"`,
+      };
+    }
+  } else {
+    // Even without an assignment code, reject generic codeless names like Assignment_1.pdf
+    if (detectedCodes.length === 0) {
+      return { matched: false, score: 0, reason: 'No subject code detected' };
+    }
+  }
+
+  // 2. Check assignment number strictly (if title carries a number, require exact match)
+  const cleanTitle = String(assignment.title || '').replace(/\s*\(.*?\)\s*$/, '').trim();
+  const titleNums = cleanTitle.match(/\d+/g);
+  if (titleNums && titleNums.length > 0) {
+    const requiredNum = titleNums[titleNums.length - 1];
+    const taskNums = extractTaskNumbers(combinedHeader, asgtCodes);
+    if (!taskNums.includes(requiredNum)) {
+      return {
+        matched: false,
+        score: 0,
+        reason: `Assignment #${requiredNum} missing or conflicted in "${fileName}"`,
+      };
+    }
+  }
+
+  // 3. Check type/category compatibility (Lab vs Assignment vs Quiz, notes/draft exclusion)
+  if (hasTypeConflict(cleanTitle, combinedHeader)) {
+    return {
+      matched: false,
+      score: 0,
+      reason: `Task type/category mismatch between "${cleanTitle}" and "${fileName}"`,
+    };
+  }
+
+  // Compute deterministic confidence score
+  let score = 70; // verified strict subject code + no conflict
+  if (titleNums && titleNums.length > 0) score += 20;
+  const titleCats = extractTaskCategories(cleanTitle);
+  const fileCats = extractTaskCategories(combinedHeader);
+  if (titleCats.some((c) => fileCats.includes(c))) score += 10;
+
+  return {
+    matched: true,
+    score: Math.min(100, score),
+    reason: `Strict subject code (${asgtCodes.join('/')}), number, and type matched "${fileName}"`,
+  };
+}
+
+/**
+ * Returns all candidate files (local and/or Google Drive) that strictly match the assignment
+ */
+function findStrictMatchingFiles(assignment, candidateFiles = []) {
+  const matched = [];
+  for (const file of candidateFiles || []) {
+    const check = evaluateStrictFileMatchForAssignment(assignment, file);
+    if (check.matched) {
+      matched.push({ file, score: check.score, reason: check.reason });
+    }
+  }
+  return matched.sort((a, b) => b.score - a.score);
 }
 
 /**
@@ -141,44 +341,31 @@ async function matchAssignmentForFile({ fileName = '', caption = '', extractedTe
   let matchReason = '';
 
   for (const asgt of fileUploadDeadlines) {
+    const strictCheck = evaluateStrictFileMatchForAssignment(asgt, { fileName, caption, extractedText });
+    if (!strictCheck.matched) {
+      continue;
+    }
+
     const cleanTitle = asgt.title.replace(/\s*\(.*?\)\s*$/, '').trim();
     const titleLower = cleanTitle.toLowerCase();
     const subjectLower = asgt.subject.toLowerCase();
-    const asgtCodes = extractSubjectCodes(`${asgt.subject} ${asgt.assignment_id || asgt.assignmentId}`);
-
-    // Rule 2: Strict Subject-Code Conflict Guard
-    // If the file specified a subject code (e.g. CS209), NEVER match an assignment from a different subject code (e.g. CS210)
-    if (detectedSubjectCodes.length > 0) {
-      const isSameSubjectCode = asgtCodes.some((code) => detectedSubjectCodes.includes(code));
-      if (!isSameSubjectCode) {
-        // Different subject code: strictly forbid matching
-        continue;
-      }
-    }
-
-    // Safety guard: Reject if number conflict exists (e.g. title has #5, but file has #4)
-    if (hasNumberConflict(asgt.title, combinedContext)) {
-      continue;
-    }
+    const asgtCodes = extractAssignmentSubjectCodes(asgt);
 
     let score = 0;
     const reasons = [];
     let hasSubjectMatch = false;
 
     // Find subject aliases matching this assignment
-    let subjectTokens = [];
+    let subjectTokens = [...new Set(asgtCodes.map((c) => c.toLowerCase()))];
     for (const [subjCode, aliases] of Object.entries(SUBJECT_ALIASES)) {
       if (
         subjectLower.includes(subjCode) ||
         asgtCodes.includes(subjCode.toUpperCase()) ||
         aliases.some((a) => subjectLower.includes(a))
       ) {
-        subjectTokens = aliases;
+        subjectTokens = [...new Set([...subjectTokens, ...aliases])];
         break;
       }
-    }
-    if (subjectTokens.length === 0) {
-      subjectTokens = asgt.subject.split(/[\s-]+/).map((s) => s.toLowerCase()).filter((s) => s.length > 2);
     }
 
     // A. Check for Subject Match in Caption (Highest priority)
@@ -186,7 +373,7 @@ async function matchAssignmentForFile({ fileName = '', caption = '', extractedTe
       if (captionLower.includes(token)) {
         score += 60;
         hasSubjectMatch = true;
-        reasons.push(`WhatsApp caption matches subject '${token}'`);
+        reasons.push(`caption matches subject '${token}'`);
         break;
       }
     }
@@ -201,31 +388,30 @@ async function matchAssignmentForFile({ fileName = '', caption = '', extractedTe
       }
     }
 
-    // C. Check for Subject Match in Document Text
+    // Require strict subject code match in filename or caption
+    if (!hasSubjectMatch) {
+      continue;
+    }
+
+    // C. Check for Subject Match bonus in Document Text
     for (const token of subjectTokens) {
       if (textLower.includes(token)) {
-        score += 25;
-        hasSubjectMatch = true;
+        score += 15;
         reasons.push(`document text mentions '${token}'`);
         break;
       }
-    }
-
-    // Rule 3: Require Subject Match!
-    // Never match an assignment on lab number alone unless either the subject code
-    // OR a strong subject name keyword also matches!
-    if (!hasSubjectMatch) {
-      continue;
     }
 
     // D. Exact Assignment Number Match
     const titleNums = cleanTitle.match(/\d+/g);
     if (titleNums && titleNums.length > 0) {
       const requiredNum = titleNums[titleNums.length - 1];
-      if (captionLower.includes(requiredNum)) {
+      const capNums = extractTaskNumbers(caption, asgtCodes);
+      const fileNums = extractTaskNumbers(fileName, asgtCodes);
+      if (capNums.includes(requiredNum)) {
         score += 35;
         reasons.push(`caption includes exact assignment #${requiredNum}`);
-      } else if (fnameLower.includes(requiredNum)) {
+      } else if (fileNums.includes(requiredNum)) {
         score += 30;
         reasons.push(`filename includes exact assignment #${requiredNum}`);
       }
@@ -241,11 +427,11 @@ async function matchAssignmentForFile({ fileName = '', caption = '', extractedTe
       }
     }
 
-    const finalScore = Math.min(100, score);
+    const finalScore = Math.min(100, Math.max(score, strictCheck.score));
     if (finalScore > highestScore) {
       highestScore = finalScore;
       bestMatch = asgt;
-      matchReason = reasons.join('; ');
+      matchReason = reasons.join('; ') || strictCheck.reason;
     }
   }
 
@@ -273,7 +459,13 @@ module.exports = {
   SUBJECT_ALIASES,
   normalizeSubjectCodes,
   extractSubjectCodes,
+  extractAssignmentSubjectCodes,
+  extractTaskNumbers,
+  extractTaskCategories,
   hasNumberConflict,
+  hasTypeConflict,
+  evaluateStrictFileMatchForAssignment,
+  findStrictMatchingFiles,
   getPendingFileUploadDeadlines,
   matchAssignmentForFile,
 };
