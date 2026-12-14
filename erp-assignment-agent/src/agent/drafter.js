@@ -265,7 +265,7 @@ Guidelines:
       <div style="max-width: 680px; margin: 0 auto; background: #ffffff; border-radius: 10px; padding: 30px; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
         <div style="border-bottom: 2px solid #3182ce; padding-bottom: 16px; margin-bottom: 20px;">
           <h2 style="color: #2b6cb0; margin: 0 0 6px 0;">AI Draft Ready: ${asgt.title}</h2>
-          <span style="font-size: 14px; color: #718096;"><strong>Course:</strong> ${asgt.subject} | <strong>Due:</strong> ${new Date(asgt.due_date).toLocaleString()}</span>
+          <span style="font-size: 14px; color: #718096;"><strong>Course:</strong> ${asgt.subject} | <strong>Due:</strong> ${new Date(asgt.due_date).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })} IST</span>
         </div>
         <p style="font-size: 14px; line-height: 1.6; color: #4a5568;">Your AI starter draft has been generated using <strong>${config.groq.model}</strong> and saved to your local drafts folder:</p>
         <div style="background: #edf2f7; padding: 12px; border-radius: 6px; font-family: monospace; font-size: 13px; margin: 16px 0; word-break: break-all;">

@@ -3,9 +3,20 @@
  */
 
 const assert = require('assert');
+const fs = require('fs');
 const http = require('http');
-const { createWebhookApp } = require('../src/webhook/whatsappServer');
+const path = require('path');
+const axios = require('axios');
+const { createWebhookApp, handleWhatsAppCommand } = require('../src/webhook/whatsappServer');
 const { scheduleSelfHealingScanIfNeeded } = require('../src/index');
+const db = require('../src/db/database');
+const { config } = require('../src/config/env');
+const erp = require('../src/browser/erpAutomation');
+const scanner = require('../src/scanner/folderScanner');
+const driveSync = require('../src/services/driveSync');
+const notifier = require('../src/notifications/notifier');
+const telegramBot = require('../src/services/telegramBot');
+const orchestrator = require('../src/agent/orchestrator');
 
 function makeGetRequest(port, path) {
   return new Promise((resolve, reject) => {
@@ -140,7 +151,247 @@ async function runTests() {
   );
   console.log('✅ Test 3 Passed: Self-healing scan waited, repopulated DB before Drive sync, and notified Telegram.\n');
 
-  console.log('🎉 All Health Endpoint & Self-Healing Tests Passed!');
+  // ------------------------------------------------------------------
+  // Tests 4-6: Cold-Start Status Auto-Sync, Startup Scan Wait, & IST Formatting
+  // ------------------------------------------------------------------
+  const tempDbPath = path.join(__dirname, 'temp_cold_start_status_test.db');
+  if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
+  await db.closeDb();
+  await db.initDb(tempDbPath);
+
+  const origWaConfig = { ...config.whatsapp };
+  const origEmailConfig = { ...config.email };
+  const origGroqKey = config.groq.apiKey;
+  const origTgToken = process.env.TELEGRAM_BOT_TOKEN;
+  const origTgChat = process.env.TELEGRAM_CHAT_ID;
+  const origResendKey = process.env.RESEND_API_KEY;
+  const origGmailRefresh = process.env.GMAIL_REFRESH_TOKEN;
+  const origAxiosPost = axios.post;
+  const origScrape = erp.scrapeDeadlines;
+  const origScanFolder = scanner.scanAssignmentsFolder;
+  const origListDrive = driveSync.listGoogleDriveFiles;
+  const origSendTg = telegramBot.sendTelegramMessage;
+
+  config.whatsapp.apiToken = 'test_wa_token';
+  config.whatsapp.phoneNumberId = '1234567890';
+  config.whatsapp.recipientPhone = '916309049745';
+  config.email.user = '';
+  config.email.pass = '';
+  config.email.resendApiKey = '';
+  config.groq.apiKey = '';
+  delete process.env.RESEND_API_KEY;
+  delete process.env.GMAIL_REFRESH_TOKEN;
+  process.env.TELEGRAM_BOT_TOKEN = '123456:TEST_BOT_TOKEN';
+  process.env.TELEGRAM_CHAT_ID = '987654321';
+
+  const whatsappOut = [];
+  const telegramOut = [];
+
+  axios.post = async (url, payload, options) => {
+    if (String(url).includes('graph.facebook.com')) {
+      whatsappOut.push(payload?.text?.body || '');
+      return { data: { messages: [{ id: `wamid.COLD_${whatsappOut.length}` }] } };
+    }
+    return origAxiosPost.call(axios, url, payload, options);
+  };
+
+  telegramBot.sendTelegramMessage = async (text) => {
+    telegramOut.push(text);
+    return { success: true, messageId: telegramOut.length };
+  };
+  scanner.scanAssignmentsFolder = async () => [];
+  driveSync.listGoogleDriveFiles = async () => ({ files: [], skipped: true });
+
+  try {
+    // Test 4: Calling status on empty cold-start DB triggers live sync & immediate alert evaluation
+    console.log('Test 4: Cold-start empty DB triggers live sync on WhatsApp "status" & Telegram "/status"...');
+    orchestrator.resetSyncStateForTesting();
+
+    let liveScrapeCount = 0;
+    const due12hIso = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
+    const due36hIso = new Date(Date.now() + 36 * 60 * 60 * 1000).toISOString();
+
+    erp.scrapeDeadlines = async () => {
+      liveScrapeCount++;
+      await db.upsertDeadline({
+        assignmentId: 'cs210_cold_quiz',
+        subject: 'CS210 - Backend Development Fundamentals',
+        title: 'Module 6 Quiz (QUIZ)',
+        description: 'Type: QUIZ',
+        dueDate: due12hIso,
+        portalUrl: 'https://www.sidus.net/modules/assessments/assessments',
+      });
+      await db.upsertDeadline({
+        assignmentId: 'ds201_cold_upload',
+        subject: 'DS201 - Foundations of Data Science',
+        title: 'Lab Report 4 (FILE UPLOAD)',
+        description: 'Type: FILE UPLOAD',
+        dueDate: due36hIso,
+        portalUrl: 'https://www.sidus.net/modules/assessments/assessments',
+      });
+    };
+
+    await handleWhatsAppCommand('status');
+
+    assert.strictEqual(liveScrapeCount, 1, 'WhatsApp cold-start status must trigger live Sidus scrape');
+    assert.ok(orchestrator.getSyncState().lastSyncedAt !== null, 'lastSyncedAt must be set after sync');
+    assert.strictEqual(
+      whatsappOut[0],
+      '⏳ Syncing latest deadlines from Sidus...',
+      `First reply on cold-start status must be syncing notice, got: ${whatsappOut[0]}`
+    );
+    const waStatusReply = whatsappOut[whatsappOut.length - 1];
+    assert.ok(
+      waStatusReply.includes('Sidus ERP Deadlines Status (2 Active)') &&
+        waStatusReply.includes('Module 6 Quiz') &&
+        waStatusReply.includes('Lab Report 4'),
+      `Status reply must show populated deadlines instead of "All Caught Up!", got: ${waStatusReply}`
+    );
+    assert.ok(!waStatusReply.includes('All Caught Up'), 'Must NOT say All Caught Up when scrape finds deadlines');
+
+    // Immediate alert evaluation on cold-start scrape completion
+    assert.strictEqual(await db.hasMilestoneAlertBeenSent('cs210_cold_quiz', 'DUE_24H'), true, 'DUE_24H must evaluate immediately');
+    assert.strictEqual(await db.hasMilestoneAlertBeenSent('ds201_cold_upload', 'MISSING_FILE_WARNING'), true, 'MISSING_FILE_WARNING must evaluate immediately');
+
+    // Also test Telegram /status cold-start directly via handleTelegramText with a mock bot instance
+    await db.closeDb();
+    if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
+    await db.initDb(tempDbPath);
+    orchestrator.resetSyncStateForTesting();
+    whatsappOut.length = 0;
+    telegramOut.length = 0;
+
+    const directTelegramMessages = [];
+    telegramBot.setTelegramBotForTesting({
+      sendMessage: async (_chatId, text) => {
+        directTelegramMessages.push(text);
+        return { message_id: directTelegramMessages.length };
+      },
+      isPolling: () => false,
+    });
+
+    try {
+      await telegramBot.handleTelegramText('/status');
+    } finally {
+      telegramBot.setTelegramBotForTesting(null);
+    }
+
+    assert.strictEqual(liveScrapeCount, 2, 'Telegram cold-start /status must also trigger live Sidus scrape');
+    assert.ok((await db.getPendingDeadlines()).length === 2, 'Telegram /status must populate deadlines before reply');
+    assert.strictEqual(
+      directTelegramMessages[0],
+      '⏳ Syncing latest deadlines from Sidus...',
+      `First Telegram cold-start reply must be syncing notice, got: ${directTelegramMessages[0]}`
+    );
+    const tgStatusReply = directTelegramMessages[directTelegramMessages.length - 1];
+    assert.ok(
+      tgStatusReply.includes('Sidus ERP Deadlines Status (2 Active)') &&
+        tgStatusReply.includes('Module 6 Quiz') &&
+        tgStatusReply.includes('Lab Report 4'),
+      `Telegram status reply must contain populated deadlines, got: ${tgStatusReply}`
+    );
+    console.log('✅ Test 4 Passed: Cold-start empty DB triggered live sync and populated deadlines before WhatsApp & Telegram status replies.\n');
+
+    // Test 5: Sending status while isStartupScanRunning === true awaits recovery completion
+    console.log('Test 5: Status while isStartupScanRunning === true awaits active startup scan before replying...');
+    await db.closeDb();
+    if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
+    await db.initDb(tempDbPath);
+    orchestrator.resetSyncStateForTesting();
+    whatsappOut.length = 0;
+
+    const delayedStartupPromise = (async () => {
+      await new Promise((r) => setTimeout(r, 80));
+      await db.upsertDeadline({
+        assignmentId: 'ma113_startup_asgt',
+        subject: 'MA113 - Linear Algebra',
+        title: 'Assignment 3 (FILE UPLOAD)',
+        description: 'Type: FILE UPLOAD',
+        dueDate: new Date(Date.now() + 20 * 60 * 60 * 1000).toISOString(),
+        portalUrl: 'https://www.sidus.net/modules/assessments/assessments',
+      });
+    })();
+    orchestrator.setStartupScanState(true, delayedStartupPromise);
+
+    try {
+      await handleWhatsAppCommand('status');
+    } finally {
+      orchestrator.setStartupScanState(false, null);
+    }
+
+    assert.strictEqual(whatsappOut[0], '⏳ Syncing latest deadlines from Sidus...');
+    assert.ok(
+      whatsappOut[whatsappOut.length - 1].includes('Assignment 3') &&
+        whatsappOut[whatsappOut.length - 1].includes('Linear Algebra'),
+      `Status after awaiting startup scan must contain restored assignment, got: ${whatsappOut[whatsappOut.length - 1]}`
+    );
+    console.log('✅ Test 5 Passed: Status awaited in-progress startup recovery scan and returned restored deadline list.\n');
+
+    // Test 6: Asia/Kolkata (IST) clock formatting (23:59:59+05:30 -> 11:59:59 PM IST)
+    console.log('Test 6: Verification of Asia/Kolkata (IST) formatting for 23:59:59+05:30...');
+    const istIso = '2026-12-09T23:59:59+05:30';
+    const istTimeStr = `${new Date(istIso).toLocaleTimeString('en-US', { timeZone: 'Asia/Kolkata' })} IST`;
+    assert.strictEqual(istTimeStr, '11:59:59 PM IST', `Expected 11:59:59 PM IST, got ${istTimeStr}`);
+    assert.ok(
+      notifier.formatIstShort(istIso).includes('11:59:59 PM IST'),
+      `formatIstShort must output 11:59:59 PM IST, got ${notifier.formatIstShort(istIso)}`
+    );
+
+    whatsappOut.length = 0;
+    const istDeadline = {
+      assignment_id: 'cs210_ist_cutoff_check',
+      subject: 'CS210 - Backend Development Fundamentals',
+      title: 'Final Cutoff Quiz (QUIZ)',
+      description: 'Type: QUIZ',
+      due_date: istIso,
+      portal_url: 'https://www.sidus.net/modules/assessments/assessments',
+    };
+    await db.upsertDeadline({
+      assignmentId: istDeadline.assignment_id,
+      subject: istDeadline.subject,
+      title: istDeadline.title,
+      description: istDeadline.description,
+      dueDate: istIso,
+      portalUrl: istDeadline.portal_url,
+    });
+    const fakeNowMs = new Date('2026-12-09T12:00:00+05:30').getTime();
+    await notifier.notifyUpcomingDeadline(
+      istDeadline,
+      { filename: 'Online Portal Activity (Complete directly on Sidus)' },
+      { milestoneKey: 'DUE_24H', nowMs: fakeNowMs }
+    );
+    assert.strictEqual(whatsappOut.length, 1);
+    assert.ok(
+      whatsappOut[0].includes('11:59:59 PM IST'),
+      `Deadline alert message must display 11:59:59 PM IST, got: ${whatsappOut[0]}`
+    );
+    assert.ok(!whatsappOut[0].includes('6:29:'), 'Must NEVER display UTC 6:29 PM');
+    console.log('✅ Test 6 Passed: 23:59:59+05:30 formatted strictly as 11:59:59 PM IST.\n');
+
+    console.log('🎉 All Health Endpoint, Self-Healing & Cold-Start Status Tests Passed!');
+  } finally {
+    axios.post = origAxiosPost;
+    erp.scrapeDeadlines = origScrape;
+    scanner.scanAssignmentsFolder = origScanFolder;
+    driveSync.listGoogleDriveFiles = origListDrive;
+    telegramBot.sendTelegramMessage = origSendTg;
+    orchestrator.resetSyncStateForTesting();
+
+    Object.assign(config.whatsapp, origWaConfig);
+    Object.assign(config.email, origEmailConfig);
+    config.groq.apiKey = origGroqKey;
+    if (origTgToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = origTgToken;
+    if (origTgChat === undefined) delete process.env.TELEGRAM_CHAT_ID;
+    else process.env.TELEGRAM_CHAT_ID = origTgChat;
+    if (origResendKey === undefined) delete process.env.RESEND_API_KEY;
+    else process.env.RESEND_API_KEY = origResendKey;
+    if (origGmailRefresh === undefined) delete process.env.GMAIL_REFRESH_TOKEN;
+    else process.env.GMAIL_REFRESH_TOKEN = origGmailRefresh;
+
+    await db.closeDb();
+    if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
+  }
 }
 
 runTests().catch((err) => {

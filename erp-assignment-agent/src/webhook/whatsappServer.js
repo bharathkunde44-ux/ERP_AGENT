@@ -359,7 +359,7 @@ _Send any command or document anytime right here in this chat!_`;
 
       if (subResult && subResult.success) {
         await db.resolvePendingApproval(pending.id, 'APPROVED');
-        const successMsg = `🎉 *Submission Successful!*\n\n• *Subject:* ${pending.subject}\n• *Assignment:* ${pending.title}\n• *File:* \`${pending.file_name}\`\n• *Source:* ${pending.source}\n• *Time:* ${new Date().toLocaleString()}\n\nProof screenshot recorded. Great job!`;
+        const successMsg = `🎉 *Submission Successful!*\n\n• *Subject:* ${pending.subject}\n• *Assignment:* ${pending.title}\n• *File:* \`${pending.file_name}\`\n• *Source:* ${pending.source}\n• *Time:* ${new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })} IST\n\nProof screenshot recorded. Great job!`;
         await notifier.sendWhatsAppMessage({ textMessage: successMsg });
       } else {
         await notifier.sendWhatsAppMessage({
@@ -394,6 +394,14 @@ _Send any command or document anytime right here in this chat!_`;
 
   // Command: STATUS / DEADLINES
   if (lower === 'status' || lower === 'deadlines') {
+    await orchestrator.ensureDeadlinesSyncedOnColdStart({
+      onSyncStart: async () => {
+        await notifier.sendWhatsAppMessage({
+          textMessage: '⏳ Syncing latest deadlines from Sidus...',
+        });
+      },
+    });
+
     const pending = await db.getPendingDeadlines();
     const report = notifier.buildDeadlinesStatusReport(pending, {
       tipText: 'Reply "draft <subject>" to generate starter drafts.',

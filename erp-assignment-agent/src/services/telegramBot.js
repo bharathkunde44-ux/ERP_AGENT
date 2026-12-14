@@ -179,7 +179,7 @@ async function executeApproval(sourceLabel = 'command') {
 
     if (subResult && subResult.success) {
       await db.resolvePendingApproval(pending.id, 'APPROVED');
-      const successMsg = `🎉 *Submission Successful!*\n\n• *Subject:* ${pending.subject}\n• *Assignment:* ${pending.title}\n• *File:* \`${pending.file_name}\`\n• *Source:* ${pending.source}\n• *Time:* ${new Date().toLocaleString()}\n\nProof screenshot recorded. Great job!`;
+      const successMsg = `🎉 *Submission Successful!*\n\n• *Subject:* ${pending.subject}\n• *Assignment:* ${pending.title}\n• *File:* \`${pending.file_name}\`\n• *Source:* ${pending.source}\n• *Time:* ${new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })} IST\n\nProof screenshot recorded. Great job!`;
       await sendTelegramMessage(successMsg);
     } else {
       await sendTelegramMessage(
@@ -393,6 +393,13 @@ Display this command menu.`;
 
   // Command: STATUS
   if (lower === '/status' || lower === 'status' || lower === 'deadlines') {
+    const orchestrator = require('../agent/orchestrator');
+    await orchestrator.ensureDeadlinesSyncedOnColdStart({
+      onSyncStart: async () => {
+        await sendTelegramMessage('⏳ Syncing latest deadlines from Sidus...');
+      },
+    });
+
     const pending = await db.getPendingDeadlines();
     const report = buildDeadlinesStatusReport(pending, {
       tipText: 'Send /draft <subject> to generate starter drafts.',
@@ -612,6 +619,11 @@ async function stopTelegramBot() {
   }
 }
 
+function setTelegramBotForTesting(customBot) {
+  botInstance = customBot;
+  isInitialized = Boolean(customBot);
+}
+
 /**
  * Returns current bot instance
  */
@@ -625,6 +637,7 @@ module.exports = {
   sendTelegramMessage,
   sendTelegramDocument,
   getTelegramBot,
+  setTelegramBotForTesting,
   handleTelegramText,
   handleTelegramDocument,
   isAuthorizedUser,

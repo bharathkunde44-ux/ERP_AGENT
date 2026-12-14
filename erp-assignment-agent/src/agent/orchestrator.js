@@ -302,7 +302,7 @@ async function runHeuristicDecisionEngine({
 
     console.log(`\n------------------------------------------------------------`);
     console.log(`Evaluating FILE UPLOAD: [${asgt.subject}] ${asgt.title}`);
-    console.log(`Due Date: ${new Date(asgt.due_date).toLocaleString()} (${hoursUntilDue.toFixed(1)}h left)`);
+    console.log(`Due Date: ${new Date(asgt.due_date).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })} IST (${hoursUntilDue.toFixed(1)}h left)`);
 
     // Strictly evaluate candidate files (local + Drive) by subject code + number + type
     const strictLocalMatches = findStrictMatchingFiles(asgt, localFiles);
@@ -388,6 +388,70 @@ async function runHeuristicDecisionEngine({
 }
 
 let isCycleRunning = false;
+let activeCyclePromise = null;
+let isStartupScanRunning = false;
+let startupScanPromise = null;
+let lastSyncedAt = null;
+
+function setStartupScanState(running, promise = null) {
+  isStartupScanRunning = Boolean(running);
+  startupScanPromise = running ? promise : null;
+}
+
+function getSyncState() {
+  return {
+    isStartupScanRunning,
+    isCycleRunning,
+    lastSyncedAt,
+  };
+}
+
+function resetSyncStateForTesting() {
+  isStartupScanRunning = false;
+  startupScanPromise = null;
+  activeCyclePromise = null;
+  isCycleRunning = false;
+  lastSyncedAt = null;
+}
+
+/**
+ * Ensures deadines are synced before serving a "status" request on a cold-start container.
+ * Awaits any in-progress startup recovery scan or runs an immediate scrape + alert evaluation
+ * if the database has 0 deadlines and no initial sync has completed yet.
+ */
+async function ensureDeadlinesSyncedOnColdStart({
+  onSyncStart = null,
+  dryRun = false,
+} = {}) {
+  await db.initDb();
+  const allDeadlines = await db.getAllDeadlines();
+  const hasAnyDeadlines = Array.isArray(allDeadlines) && allDeadlines.length > 0;
+  const needsSync =
+    isStartupScanRunning ||
+    isCycleRunning ||
+    (!hasAnyDeadlines && lastSyncedAt === null);
+
+  if (!needsSync) {
+    return { synced: false, reason: 'ALREADY_SYNCED', lastSyncedAt };
+  }
+
+  if (typeof onSyncStart === 'function') {
+    await onSyncStart();
+  }
+
+  if (isStartupScanRunning && startupScanPromise) {
+    await startupScanPromise;
+    return { synced: true, reason: 'AWAITED_STARTUP_SCAN', lastSyncedAt };
+  }
+
+  if (isCycleRunning && activeCyclePromise) {
+    await activeCyclePromise;
+    return { synced: true, reason: 'AWAITED_ACTIVE_CYCLE', lastSyncedAt };
+  }
+
+  await module.exports.runAgentCycle({ dryRun, isInitialBoot: !hasAnyDeadlines });
+  return { synced: true, reason: 'TRIGGERED_COLD_START_SYNC', lastSyncedAt };
+}
 
 /**
  * Main Autonomous Orchestration Cycle
@@ -404,6 +468,7 @@ async function runAgentCycle(options = {}) {
 
   isCycleRunning = true;
 
+  activeCyclePromise = (async () => {
   try {
     console.log('\n' + '='.repeat(60));
     console.log(`AUTONOMOUS AGENT CYCLE STARTED [${new Date().toISOString()}]`);
@@ -421,6 +486,7 @@ async function runAgentCycle(options = {}) {
   // 1. Scrape latest deadlines from ERP portal
   try {
     await erp.scrapeDeadlines({ portalUrl: config.erp.portalUrl });
+    lastSyncedAt = new Date().toISOString();
   } catch (err) {
     console.warn(`[Browser Scraper] Note: Scrape step had issue (${err.message}). Continuing with existing DB records.`);
   }
@@ -740,6 +806,13 @@ RULES:
   } finally {
     isCycleRunning = false;
   }
+  })();
+
+  try {
+    return await activeCyclePromise;
+  } finally {
+    activeCyclePromise = null;
+  }
 }
 
 module.exports = {
@@ -748,6 +821,10 @@ module.exports = {
   processDeterministicMissingFileWarnings,
   checkAndNotifyDeadlineMilestones,
   checkDeadlineMilestonesFromDb,
+  ensureDeadlinesSyncedOnColdStart,
+  setStartupScanState,
+  getSyncState,
+  resetSyncStateForTesting,
   isAssignmentOpensInFuture,
   isFileUploadAssignment,
   createGroqClient,

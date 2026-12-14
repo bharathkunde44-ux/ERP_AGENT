@@ -571,7 +571,7 @@ async function notifyNewAssignment(assignment) {
   }
 
   const typeLabel = resolveAssignmentTypeLabel(assignment);
-  const dueFormatted = new Date(assignment.due_date).toLocaleString();
+  const dueFormatted = `${new Date(assignment.due_date).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })} IST`;
   const message = `🆕 *New Assignment Uploaded*\n\n📌 *Subject:* ${assignment.subject}\n📝 *Title:* ${assignment.title}\n🏷️ *Type:* ${typeLabel}\n📅 *Due Date:* ${dueFormatted}\n\n🔗 ${assignment.portal_url || config.erp.portalUrl}`;
 
   let tgRes = { success: false };
@@ -625,8 +625,8 @@ async function notifyDeadlineUpdated(assignment, oldDueDate, newDueDate) {
     return { skipped: true };
   }
 
-  const oldLabel = oldDueDate ? new Date(oldDueDate).toLocaleString() : 'Unknown';
-  const newLabel = new Date(newDueDate || assignment.due_date).toLocaleString();
+  const oldLabel = oldDueDate ? `${new Date(oldDueDate).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })} IST` : 'Unknown';
+  const newLabel = `${new Date(newDueDate || assignment.due_date).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })} IST`;
   const typeLabel = resolveAssignmentTypeLabel(assignment);
 
   const message = `📅 *Assignment Deadline Updated*\n\n📌 *Subject:* ${assignment.subject}\n📝 *Title:* ${assignment.title}\n🏷️ *Type:* ${typeLabel}\n🕒 *Previous Due:* ${oldLabel}\n🆕 *New Due:* ${newLabel}\n\n🔗 ${assignment.portal_url || config.erp.portalUrl}`;
@@ -713,7 +713,7 @@ async function notifyUpcomingDeadline(assignment, matchingFile = null, options =
   const items = [
     { label: 'Subject', value: assignment.subject },
     { label: 'Assignment', value: assignment.title },
-    { label: 'Due Date', value: new Date(assignment.due_date).toLocaleString() },
+    { label: 'Due Date', value: `${new Date(assignment.due_date).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })} IST` },
     { label: 'Time Remaining', value: timeRemainingLabel },
     { label: 'File Status', value: fileStatus },
   ];
@@ -733,7 +733,7 @@ async function notifyUpcomingDeadline(assignment, matchingFile = null, options =
   const textContent = `Deadline Alert (${milestoneKey})!\n\nSubject: ${assignment.subject}\nAssignment: ${assignment.title}\nDue Date: ${assignment.due_date}\nTime Remaining: ${timeRemainingLabel}\nLocal File: ${fileStatus}\nPortal: ${assignment.portal_url || config.erp.portalUrl}`;
 
   const headerEmoji = milestoneKey === 'DUE_NOW' ? '🚨 *FINAL DUE WINDOW*' : '⏰ *ERP Deadline Alert*';
-  const waMessage = `${headerEmoji} (${milestoneKey})\n\n📌 *Subject:* ${assignment.subject}\n📝 *Assignment:* ${assignment.title}\n⏳ *Due in:* ${timeRemainingLabel} (${new Date(assignment.due_date).toLocaleTimeString()})\n📁 *Status:* ${fileStatus}\n\n🔗 ${assignment.portal_url || config.erp.portalUrl}`;
+  const waMessage = `${headerEmoji} (${milestoneKey})\n\n📌 *Subject:* ${assignment.subject}\n📝 *Assignment:* ${assignment.title}\n⏳ *Due in:* ${timeRemainingLabel} (${new Date(assignment.due_date).toLocaleTimeString('en-US', { timeZone: 'Asia/Kolkata' })} IST)\n📁 *Status:* ${fileStatus}\n\n🔗 ${assignment.portal_url || config.erp.portalUrl}`;
 
   // Email
   const emailRes = await sendEmail({ subject, htmlContent, textContent });
@@ -799,7 +799,7 @@ async function notifyAutoSubmitted(assignment, filePath, screenshotPath, confide
     { label: 'Submitted File', value: filename },
     { label: 'AI Match Confidence', value: `${confidenceScore}%` },
     { label: 'Decision Reason', value: reasoning },
-    { label: 'Submitted At', value: new Date().toLocaleString() },
+    { label: 'Submitted At', value: `${new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })} IST` },
   ];
 
   const attachments = [];
@@ -879,9 +879,10 @@ function formatIstShort(dateInput) {
   const year = ist.getUTCFullYear();
   let hh = ist.getUTCHours();
   const min = String(ist.getUTCMinutes()).padStart(2, '0');
-  const ampm = hh >= 12 ? 'pm' : 'am';
+  const sec = String(ist.getUTCSeconds()).padStart(2, '0');
+  const ampm = hh >= 12 ? 'PM' : 'AM';
   hh = hh % 12 || 12;
-  return `${day} ${mon} ${year}, ${hh}:${min} ${ampm} IST`;
+  return `${day} ${mon} ${year}, ${hh}:${min}:${sec} ${ampm} IST`;
 }
 
 /**
@@ -984,7 +985,7 @@ async function notifyMissingFileWarning(assignment, options = {}) {
   const items = [
     { label: 'Subject', value: assignment.subject },
     { label: 'Assignment', value: assignment.title },
-    { label: 'Due Date', value: new Date(assignment.due_date).toLocaleString() },
+    { label: 'Due Date', value: `${new Date(assignment.due_date).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })} IST` },
     { label: 'Time Remaining', value: `ONLY ${hoursLeft} hours left!` },
     {
       label: 'Warning',

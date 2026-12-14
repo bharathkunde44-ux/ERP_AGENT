@@ -36,7 +36,7 @@ function printBanner() {
 ║                AUTONOMOUS COLLEGE ERP ASSIGNMENT AGENT               ║
 ║              24/7 Bidirectional AI Assistant & Monitor               ║
 ╚══════════════════════════════════════════════════════════════════════╝
-  Local Time:     ${new Date().toLocaleString()}
+  Local Time:     ${new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })} IST
   ERP Portal:     ${isMock ? 'http://localhost:3000 (MOCK)' : config.erp.portalUrl}
   Groq Model:     ${config.groq.model}
   Assignments:    ${config.paths.collegeAssignments}
@@ -180,39 +180,53 @@ async function performSelfHealingScan({ dryRun = false, deps = {} } = {}) {
   const driveSyncRef = deps.driveSync || driveSync;
   const telegramBotRef = deps.telegramBot || telegramBot;
 
-  console.log('\n[Self-Healing] Starting background Sidus ERP scrape + Google Drive sync...');
+  const scanPromise = (async () => {
+    console.log('\n[Self-Healing] Starting background Sidus ERP scrape + Google Drive sync...');
 
-  let cycleResult = null;
-  try {
-    cycleResult = await orchestratorRef.runAgentCycle({ dryRun, isInitialBoot: true });
-  } catch (err) {
-    console.error('[Self-Healing] Sidus ERP scrape error:', err.message);
+    let cycleResult = null;
+    try {
+      cycleResult = await orchestratorRef.runAgentCycle({ dryRun, isInitialBoot: true });
+    } catch (err) {
+      console.error('[Self-Healing] Sidus ERP scrape error:', err.message);
+    }
+
+    if (cycleResult && cycleResult.status === 'ALREADY_RUNNING') {
+      console.log('[Self-Healing] Scan already in progress via another trigger; skipping duplicate recovery.');
+      return { status: 'SKIPPED_ALREADY_RUNNING' };
+    }
+
+    try {
+      await driveSyncRef.syncGoogleDriveFiles();
+    } catch (driveErr) {
+      console.warn('[Self-Healing] Google Drive sync notice:', driveErr.message);
+    }
+
+    try {
+      const recoveredDeadlines = await dbRef.getPendingDeadlines();
+      const recoveredCount = Array.isArray(recoveredDeadlines) ? recoveredDeadlines.length : 0;
+      console.log(`[Self-Healing] Auto-recovery scan complete. Active deadlines restored: ${recoveredCount}`);
+
+      await telegramBotRef.sendTelegramMessage(
+        `🔄 *Auto-Recovery Scan Complete:* System initialized cleanly and restored *${recoveredCount}* active Sidus deadline(s).`
+      );
+
+      return { status: 'COMPLETED', recoveredCount };
+    } catch (err) {
+      console.warn('[Self-Healing] Error finalizing recovery confirmation:', err.message);
+      return { status: 'COMPLETED_WITH_WARNINGS', error: err.message };
+    }
+  })();
+
+  if (typeof orchestratorRef.setStartupScanState === 'function') {
+    orchestratorRef.setStartupScanState(true, scanPromise);
   }
 
-  if (cycleResult && cycleResult.status === 'ALREADY_RUNNING') {
-    console.log('[Self-Healing] Scan already in progress via another trigger; skipping duplicate recovery.');
-    return { status: 'SKIPPED_ALREADY_RUNNING' };
-  }
-
   try {
-    await driveSyncRef.syncGoogleDriveFiles();
-  } catch (driveErr) {
-    console.warn('[Self-Healing] Google Drive sync notice:', driveErr.message);
-  }
-
-  try {
-    const recoveredDeadlines = await dbRef.getPendingDeadlines();
-    const recoveredCount = Array.isArray(recoveredDeadlines) ? recoveredDeadlines.length : 0;
-    console.log(`[Self-Healing] Auto-recovery scan complete. Active deadlines restored: ${recoveredCount}`);
-
-    await telegramBotRef.sendTelegramMessage(
-      `🔄 *Auto-Recovery Scan Complete:* System initialized cleanly and restored *${recoveredCount}* active Sidus deadline(s).`
-    );
-
-    return { status: 'COMPLETED', recoveredCount };
-  } catch (err) {
-    console.warn('[Self-Healing] Error finalizing recovery confirmation:', err.message);
-    return { status: 'COMPLETED_WITH_WARNINGS', error: err.message };
+    return await scanPromise;
+  } finally {
+    if (typeof orchestratorRef.setStartupScanState === 'function') {
+      orchestratorRef.setStartupScanState(false, null);
+    }
   }
 }
 
@@ -222,6 +236,7 @@ async function performSelfHealingScan({ dryRun = false, deps = {} } = {}) {
  */
 async function scheduleSelfHealingScanIfNeeded({ delayMs = 10000, dryRun = false, deps = {} } = {}) {
   const dbRef = deps.db || db;
+  const orchestratorRef = deps.orchestrator || orchestrator;
   const pending = await dbRef.getPendingDeadlines();
   const activeCount = Array.isArray(pending) ? pending.length : 0;
 
@@ -235,6 +250,13 @@ async function scheduleSelfHealingScanIfNeeded({ delayMs = 10000, dryRun = false
   );
 
   const timer = setTimeout(() => {
+    if (
+      typeof orchestratorRef.getSyncState === 'function' &&
+      orchestratorRef.getSyncState().lastSyncedAt !== null
+    ) {
+      console.log('[Self-Healing] Deadlines already synced via user command; skipping scheduled startup scan.');
+      return;
+    }
     performSelfHealingScan({ dryRun, deps }).catch((err) => {
       console.error('[Self-Healing] Unexpected recovery failure:', err.message);
     });
