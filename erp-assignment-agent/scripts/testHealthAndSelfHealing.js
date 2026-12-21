@@ -233,19 +233,22 @@ async function runTests() {
 
     await handleWhatsAppCommand('status');
 
-    assert.strictEqual(liveScrapeCount, 1, 'WhatsApp cold-start status must trigger live Sidus scrape');
-    assert.ok(orchestrator.getSyncState().lastSyncedAt !== null, 'lastSyncedAt must be set after sync');
     assert.strictEqual(
       whatsappOut[0],
-      '⏳ Syncing latest deadlines from Sidus...',
-      `First reply on cold-start status must be syncing notice, got: ${whatsappOut[0]}`
+      "⏳ Fresh restart—first Sidus scan is running. I'll send the full deadline list as soon as it finishes.",
+      `First reply on empty cold-start status must be immediate fresh-restart notice, got: ${whatsappOut[0]}`
     );
+
+    await orchestrator.waitForColdStartStatusDelivery();
+
+    assert.strictEqual(liveScrapeCount, 1, 'WhatsApp cold-start status must trigger live Sidus scrape');
+    assert.ok(orchestrator.getSyncState().lastSyncedAt !== null, 'lastSyncedAt must be set after sync');
     const waStatusReply = whatsappOut[whatsappOut.length - 1];
     assert.ok(
       waStatusReply.includes('Sidus ERP Deadlines Status (2 Active)') &&
         waStatusReply.includes('Module 6 Quiz') &&
         waStatusReply.includes('Lab Report 4'),
-      `Status reply must show populated deadlines instead of "All Caught Up!", got: ${waStatusReply}`
+      `Status follow-up push must show populated deadlines instead of "All Caught Up!", got: ${waStatusReply}`
     );
     assert.ok(!waStatusReply.includes('All Caught Up'), 'Must NOT say All Caught Up when scrape finds deadlines');
 
@@ -272,28 +275,29 @@ async function runTests() {
 
     try {
       await telegramBot.handleTelegramText('/status');
+      assert.strictEqual(
+        directTelegramMessages[0],
+        "⏳ Fresh restart—first Sidus scan is running. I'll send the full deadline list as soon as it finishes.",
+        `First Telegram cold-start reply must be fresh-restart notice, got: ${directTelegramMessages[0]}`
+      );
+      await orchestrator.waitForColdStartStatusDelivery();
     } finally {
       telegramBot.setTelegramBotForTesting(null);
     }
 
     assert.strictEqual(liveScrapeCount, 2, 'Telegram cold-start /status must also trigger live Sidus scrape');
-    assert.ok((await db.getPendingDeadlines()).length === 2, 'Telegram /status must populate deadlines before reply');
-    assert.strictEqual(
-      directTelegramMessages[0],
-      '⏳ Syncing latest deadlines from Sidus...',
-      `First Telegram cold-start reply must be syncing notice, got: ${directTelegramMessages[0]}`
-    );
+    assert.ok((await db.getPendingDeadlines()).length === 2, 'Telegram /status must populate deadlines before push');
     const tgStatusReply = directTelegramMessages[directTelegramMessages.length - 1];
     assert.ok(
       tgStatusReply.includes('Sidus ERP Deadlines Status (2 Active)') &&
         tgStatusReply.includes('Module 6 Quiz') &&
         tgStatusReply.includes('Lab Report 4'),
-      `Telegram status reply must contain populated deadlines, got: ${tgStatusReply}`
+      `Telegram status follow-up must contain populated deadlines, got: ${tgStatusReply}`
     );
-    console.log('✅ Test 4 Passed: Cold-start empty DB triggered live sync and populated deadlines before WhatsApp & Telegram status replies.\n');
+    console.log('✅ Test 4 Passed: Cold-start empty DB sent immediate notice and pushed full deadlines upon completion.\n');
 
-    // Test 5: Sending status while isStartupScanRunning === true awaits recovery completion
-    console.log('Test 5: Status while isStartupScanRunning === true awaits active startup scan before replying...');
+    // Test 5: Sending status while isStartupScanRunning === true sends notice immediately and pushes once scan settles
+    console.log('Test 5: Status while isStartupScanRunning === true pushes restored deadline list upon completion...');
     await db.closeDb();
     if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
     await db.initDb(tempDbPath);
@@ -315,17 +319,21 @@ async function runTests() {
 
     try {
       await handleWhatsAppCommand('status');
+      assert.strictEqual(
+        whatsappOut[0],
+        "⏳ Fresh restart—first Sidus scan is running. I'll send the full deadline list as soon as it finishes."
+      );
+      await orchestrator.waitForColdStartStatusDelivery();
     } finally {
       orchestrator.setStartupScanState(false, null);
     }
 
-    assert.strictEqual(whatsappOut[0], '⏳ Syncing latest deadlines from Sidus...');
     assert.ok(
       whatsappOut[whatsappOut.length - 1].includes('Assignment 3') &&
         whatsappOut[whatsappOut.length - 1].includes('Linear Algebra'),
-      `Status after awaiting startup scan must contain restored assignment, got: ${whatsappOut[whatsappOut.length - 1]}`
+      `Status push after startup scan must contain restored assignment, got: ${whatsappOut[whatsappOut.length - 1]}`
     );
-    console.log('✅ Test 5 Passed: Status awaited in-progress startup recovery scan and returned restored deadline list.\n');
+    console.log('✅ Test 5 Passed: Status replied immediately on cold start and pushed restored deadline list once scan finished.\n');
 
     // Test 6: Asia/Kolkata (IST) clock formatting (23:59:59+05:30 -> 11:59:59 PM IST)
     console.log('Test 6: Verification of Asia/Kolkata (IST) formatting for 23:59:59+05:30...');

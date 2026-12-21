@@ -273,11 +273,10 @@ async function scheduleSelfHealingScanIfNeeded({ delayMs = 10000, dryRun = false
   );
 
   const timer = setTimeout(() => {
-    if (
-      typeof orchestratorRef.getSyncState === 'function' &&
-      orchestratorRef.getSyncState().lastSyncedAt !== null
-    ) {
-      console.log('[Self-Healing] Deadlines already synced via user command; skipping scheduled startup scan.');
+    const syncState =
+      typeof orchestratorRef.getSyncState === 'function' ? orchestratorRef.getSyncState() : null;
+    if (syncState && (syncState.lastSyncedAt !== null || syncState.hasActivePromise)) {
+      console.log('[Self-Healing] Sync already completed or in progress via user command; skipping scheduled startup scan.');
       return;
     }
     performSelfHealingScan({ dryRun, deps }).catch((err) => {

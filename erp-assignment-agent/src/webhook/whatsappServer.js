@@ -409,22 +409,17 @@ _Send any command or document anytime right here in this chat!_`;
   ) {
     const showAll = /\ball\b/.test(lower);
     const tipText = 'Reply "draft <subject>" to generate starter drafts.';
-    const syncRes = await orchestrator.ensureDeadlinesSyncedOnColdStart({
+    await orchestrator.handleStatusRequest({
       channel: 'whatsapp',
-      onSyncStart: async () => {
+      showAll,
+      tipText,
+      sendReply: async (messageText, opts = {}) => {
         await notifier.sendWhatsAppMessage({
-          textMessage: '⏳ Syncing latest deadlines from Sidus...',
-          skipQueue: true,
+          textMessage: messageText,
+          skipQueue: Boolean(opts.skipQueue),
         });
       },
     });
-
-    const pending = await db.getPendingDeadlines();
-    const report = syncRes && syncRes.error
-      ? notifier.buildSyncErrorStatusReport(syncRes.error, pending, { tipText, showAll })
-      : notifier.buildDeadlinesStatusReport(pending, { tipText, showAll });
-
-    await notifier.sendWhatsAppMessage({ textMessage: report });
     return;
   }
 

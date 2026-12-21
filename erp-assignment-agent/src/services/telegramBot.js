@@ -423,19 +423,14 @@ Display this command menu.`;
     const orchestrator = require('../agent/orchestrator');
     const showAll = /\ball\b/.test(lower);
     const tipText = 'Send /draft <subject> to generate starter drafts.';
-    const syncRes = await orchestrator.ensureDeadlinesSyncedOnColdStart({
+    await orchestrator.handleStatusRequest({
       channel: 'telegram',
-      onSyncStart: async () => {
-        await sendTelegramMessage('⏳ Syncing latest deadlines from Sidus...');
+      showAll,
+      tipText,
+      sendReply: async (messageText) => {
+        await sendTelegramMessage(messageText);
       },
     });
-
-    const pending = await db.getPendingDeadlines();
-    const report = syncRes && syncRes.error
-      ? buildSyncErrorStatusReport(syncRes.error, pending, { tipText, showAll })
-      : buildDeadlinesStatusReport(pending, { tipText, showAll });
-
-    await sendTelegramMessage(report);
     return;
   }
 

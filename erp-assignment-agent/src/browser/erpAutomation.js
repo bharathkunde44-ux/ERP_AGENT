@@ -11,8 +11,214 @@ const fs = require('fs');
 const { config } = require('../config/env');
 const db = require('../db/database');
 
-const DEFAULT_SCRAPE_TIMEOUT_MS = 120000;
+const DEFAULT_SCRAPE_TIMEOUT_MS = 210000;
+const API_FETCH_CONCURRENCY = 3;
 let browserLockTail = Promise.resolve();
+
+/**
+ * Cooperative bounded-concurrency worker pool supporting AbortSignal
+ */
+async function runWithConcurrency(items = [], concurrency = API_FETCH_CONCURRENCY, workerFn, signal = null) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(Number(concurrency) || 1, items.length));
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      if (signal && signal.aborted) break;
+      const idx = nextIndex++;
+      results[idx] = await workerFn(items[idx], idx);
+    }
+  });
+
+  await Promise.all(workers);
+  return results;
+}
+
+/**
+ * Extracts subject/course IDs and API endpoint templates from intercepted Sidus JSON responses
+ */
+function extractSubjectApiHintsFromPayload(payload, reqUrl, subjectHintsMap, templateHolder) {
+  if (!payload || typeof payload !== 'object') return;
+
+  // Detect per-subject assessment API URL pattern, e.g. /assessments?subject_id=42 or /subjects/42/assessments
+  if (reqUrl && typeof reqUrl === 'string') {
+    const queryIdMatch = reqUrl.match(/([?&](?:subject_id|course_id|subjectId|courseId)=)([^&]+)/i);
+    const pathIdMatch = reqUrl.match(/(\/(?:subjects|courses)\/)([^/?]+)(\/assessments?)/i);
+    if (queryIdMatch && !templateHolder.urlTemplate) {
+      templateHolder.urlTemplate = reqUrl.replace(queryIdMatch[0], `${queryIdMatch[1]}{SUBJECT_ID}`);
+    } else if (pathIdMatch && !templateHolder.urlTemplate) {
+      templateHolder.urlTemplate = reqUrl.replace(pathIdMatch[0], `${pathIdMatch[1]}{SUBJECT_ID}${pathIdMatch[3]}`);
+    }
+  }
+
+  const visited = new WeakSet();
+  const walk = (node, depth = 0) => {
+    if (!node || typeof node !== 'object' || depth > 6 || visited.has(node)) return;
+    visited.add(node);
+
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+
+    const subjId = node.subject_id || node.subjectId || node.course_id || node.courseId || node.id;
+    const subjCode = node.subject_code || node.subjectCode || node.course_code || node.courseCode || node.code;
+    const subjName = node.subject_name || node.subjectName || node.course_name || node.courseName || node.name;
+    const apiEndpoint = node.assessments_url || node.assessmentsUrl || node.api_url || node.apiUrl || null;
+
+    if (subjId && (subjCode || subjName || apiEndpoint)) {
+      const hint = {
+        subjectId: String(subjId),
+        subjectCode: subjCode ? String(subjCode) : '',
+        subjectName: subjName ? String(subjName) : '',
+        directApiUrl: apiEndpoint ? String(apiEndpoint) : null,
+      };
+      if (hint.subjectCode) subjectHintsMap.set(`code:${normalizeMatchKey(hint.subjectCode)}`, hint);
+      if (hint.subjectName) subjectHintsMap.set(`name:${normalizeMatchKey(hint.subjectName)}`, hint);
+    }
+
+    for (const val of Object.values(node)) {
+      if (val && typeof val === 'object') walk(val, depth + 1);
+    }
+  };
+
+  walk(payload, 0);
+}
+
+/**
+ * Converts a direct JSON assessment response payload into standard Sidus Ongoing deadline objects.
+ * Returns { ok: true, items } when the payload contains recognized assessment structure,
+ * or { ok: false, items: [] } so callers can fall back to DOM extraction cleanly.
+ */
+function convertApiRecordsToDeadlines(payload, subjectMeta = {}, portalUrl = '', origin = '') {
+  if (!payload || typeof payload !== 'object') {
+    return { ok: false, items: [] };
+  }
+
+  const rawItems = [];
+  const visited = new WeakSet();
+
+  const walk = (node, tabHint = 'Theory', depth = 0) => {
+    if (!node || typeof node !== 'object' || depth > 6 || visited.has(node)) return;
+    visited.add(node);
+
+    if (Array.isArray(node)) {
+      for (const el of node) walk(el, tabHint, depth + 1);
+      return;
+    }
+
+    const title = node.title || node.name || node.assessment_name || node.assessmentTitle || node.assessment_title;
+    const rawDue =
+      node.due_date ||
+      node.dueDate ||
+      node.due_at ||
+      node.dueAt ||
+      node.deadline ||
+      node.submission_deadline ||
+      node.end_date ||
+      node.endDate ||
+      node.close_at ||
+      node.closeAt;
+
+    if (title && rawDue) {
+      rawItems.push({ node, tabHint });
+      return;
+    }
+
+    for (const [k, v] of Object.entries(node)) {
+      if (!v || typeof v !== 'object') continue;
+      let nextTab = tabHint;
+      if (/^lab$/i.test(k)) nextTab = 'Lab';
+      else if (/^project$/i.test(k)) nextTab = 'Project';
+      else if (/^theory$/i.test(k)) nextTab = 'Theory';
+      walk(v, nextTab, depth + 1);
+    }
+  };
+
+  walk(payload, 'Theory', 0);
+
+  if (rawItems.length === 0) {
+    // Recognize valid empty assessment JSON arrays (e.g. { data: [] } or []) without failing when explicitly structured
+    const hasContainerList =
+      Array.isArray(payload) ||
+      Array.isArray(payload.data) ||
+      Array.isArray(payload.assessments) ||
+      Array.isArray(payload.items) ||
+      Array.isArray(payload.results);
+    return { ok: hasContainerList, items: [] };
+  }
+
+  const extracted = [];
+  for (const { node, tabHint } of rawItems) {
+    const rawStatus = node.status || node.state || node.assessment_status || '';
+    if (node.is_submitted === true || node.submitted === true) continue;
+    if (rawStatus && !/Ongoing|Active|Open/i.test(String(rawStatus))) continue;
+
+    const titleRaw = String(
+      node.title || node.name || node.assessment_name || node.assessmentTitle || 'Untitled Assessment'
+    ).trim();
+    const cleanTitle = titleRaw.replace(/\s*\([^)]*\)\s*$/g, '').trim() || titleRaw;
+    const rawType = node.type || node.assessment_type || node.assessmentType || node.category || node.mode || 'ASSESSMENT';
+    const assessmentType = String(rawType).trim().toUpperCase();
+    const tabName = String(node.tab || node.component || node.section || tabHint || 'Theory').trim();
+
+    const subjCode = String(
+      node.subject_code || node.subjectCode || node.course_code || node.courseCode || subjectMeta.subjectCode || ''
+    ).trim();
+    const subjName = String(
+      node.subject_name || node.subjectName || node.course_name || node.courseName || subjectMeta.subjectName || 'Unknown Subject'
+    ).trim();
+
+    const rawExplicitOpens =
+      node.opens_at || node.opensAt || node.open_at || node.openAt || node.available_from || node.availableFrom || null;
+    const rawStart = node.start_date || node.startDate || node.start_at || node.startAt || null;
+    const rawDue =
+      node.due_date || node.dueDate || node.due_at || node.dueAt || node.deadline || node.end_date || node.endDate || node.close_at || null;
+
+    const opensAt = normalizeDateValue(rawExplicitOpens || rawStart, { isEndDate: false });
+    let dueDate = normalizeDateValue(rawDue, { isEndDate: true });
+    if (!dueDate) continue;
+
+    // Enforce Hard Date Sanity Invariant
+    if (opensAt) {
+      const opensMs = new Date(opensAt).getTime();
+      const dueMs = new Date(dueDate).getTime();
+      const fallbackEnd = node.end_date || node.endDate || node.close_at || node.closeAt;
+      if (!Number.isNaN(opensMs) && !Number.isNaN(dueMs) && dueMs <= opensMs && fallbackEnd) {
+        const altDue = normalizeDateValue(fallbackEnd, { isEndDate: true });
+        if (altDue && new Date(altDue).getTime() > opensMs) {
+          dueDate = altDue;
+        }
+      }
+    }
+
+    const dueDateOnly = dueDate.split('T')[0];
+    const pointsText = node.max_points ?? node.maxPoints ?? node.points ?? '';
+    const href = node.url || node.href || node.portal_url || null;
+    const cleanSlug = `${subjCode}_${tabName}_${cleanTitle}`
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_|_$/g, '');
+
+    extracted.push({
+      assignmentId: cleanSlug,
+      subject: subjCode ? `${subjCode} - ${subjName}` : subjName,
+      title: `${cleanTitle} (${assessmentType})`,
+      description: `SubjectIndex: ${subjectMeta.index ?? 0} | SubjectName: ${subjName} | SubjectCode: ${subjCode} | Tab: ${tabName} | Type: ${assessmentType} | Start: ${rawStart || ''} | Due: ${rawDue || ''}${opensAt ? ` | Opens: ${opensAt}` : ''} | Max Points: ${pointsText} | Source: API`,
+      dueDate,
+      dueDateOnly,
+      opensAt,
+      status: 'PENDING',
+      portalUrl: href
+        ? (String(href).startsWith('http') ? String(href) : `${origin}${String(href).startsWith('/') ? '' : '/'}${href}`)
+        : `${portalUrl}#subjectIdx=${subjectMeta.index ?? 0}&subject=${encodeURIComponent(subjName)}&tab=${encodeURIComponent(tabName)}&title=${encodeURIComponent(cleanTitle)}`,
+    });
+  }
+
+  return { ok: true, items: extracted };
+}
 
 function formatRssMb() {
   return (process.memoryUsage().rss / (1024 * 1024)).toFixed(1);
@@ -982,12 +1188,24 @@ async function scrapeAssignments(customPageOrOptions = null, customUrlOrOptions 
     const url = getPortalUrl(resolvedCustomUrl);
     const scrapedDeadlines = [];
     const interceptedApiMap = new Map();
+    const subjectHintsMap = new Map();
+    const discoveredTemplateHolder = { urlTemplate: optionsObj.subjectApiUrlTemplate || null };
+    const capturedAuthHeaders = {};
     const pendingApiReads = new Set();
+    const abortController = new AbortController();
 
     const responseHandler = (response) => {
       const readPromise = (async () => {
         try {
           const reqUrl = typeof response?.url === 'function' ? response.url() : '';
+          const reqObj = typeof response?.request === 'function' ? response.request() : null;
+          const reqHeaders = reqObj && typeof reqObj.headers === 'function' ? reqObj.headers() : {};
+          for (const hKey of ['authorization', 'x-csrf-token', 'x-xsrf-token', 'x-auth-token']) {
+            if (reqHeaders[hKey] && !capturedAuthHeaders[hKey]) {
+              capturedAuthHeaders[hKey] = reqHeaders[hKey];
+            }
+          }
+
           const headers = typeof response?.headers === 'function' ? response.headers() : {};
           const contentType = String(headers['content-type'] || headers['Content-Type'] || '').toLowerCase();
           const status = typeof response?.status === 'function' ? response.status() : 200;
@@ -1002,6 +1220,7 @@ async function scrapeAssignments(customPageOrOptions = null, customUrlOrOptions 
           const payload = await response.json().catch(() => null);
           if (payload) {
             const captured = extractAssessmentDatesFromApiPayload(payload, interceptedApiMap);
+            extractSubjectApiHintsFromPayload(payload, reqUrl, subjectHintsMap, discoveredTemplateHolder);
             if (captured > 0) {
               console.log(`[Browser Scraper] Intercepted ${captured} assessment date record(s) from API JSON (${reqUrl}).`);
             }
@@ -1022,9 +1241,120 @@ async function scrapeAssignments(customPageOrOptions = null, customUrlOrOptions 
     let timeoutHandle = null;
     const timeoutPromise = new Promise((_, reject) => {
       timeoutHandle = setTimeout(() => {
-        reject(new Error(`Sidus portal scrape timed out after ${Math.round(scrapeTimeoutMs / 1000)}s`));
+        const err = new Error(`Sidus portal scrape timed out after ${Math.round(scrapeTimeoutMs / 1000)}s`);
+        abortController.abort(err);
+        reject(err);
       }, scrapeTimeoutMs);
     });
+
+    const extractDomSubject = async (buttonEl, subjectIdx, subjectHeader) => {
+      let subjectOngoingCount = 0;
+      const itemsCollected = [];
+      await buttonEl.click();
+
+      await page.waitForSelector('table tbody tr', { timeout: 10000 }).catch(() => {});
+      await page.waitForTimeout(400);
+
+      const tabNames = ['Theory', 'Lab', 'Project'];
+      for (const tabName of tabNames) {
+        if (abortController.signal.aborted) break;
+        const tabButton = page
+          .locator('button, div[role="tab"]')
+          .filter({ hasText: new RegExp(`^${tabName}`, 'i') })
+          .first();
+
+        if ((await tabButton.count()) > 0) {
+          const tabText = (await tabButton.innerText().catch(() => '')).trim();
+          if (new RegExp(`^${tabName}\\s*\\n?\\s*0$`, 'i').test(tabText)) {
+            continue;
+          }
+          await tabButton.click().catch(() => {});
+          await page.waitForTimeout(250);
+        }
+
+        await page.evaluate(() => {
+          const tableParent = document.querySelector('table')?.parentElement;
+          if (tableParent && tableParent.scrollTo) {
+            tableParent.scrollTo(0, 10000);
+          }
+          window.scrollTo(0, document.body.scrollHeight);
+        });
+        await page.waitForTimeout(200);
+
+        if (pendingApiReads.size > 0) {
+          await Promise.allSettled([...pendingApiReads]);
+        }
+        const items = await extractTableRowsOnCurrentTab(page, tabName, url, subjectIdx, interceptedApiMap);
+        for (const item of items) {
+          if (!itemsCollected.some((d) => d.assignmentId === item.assignmentId)) {
+            itemsCollected.push(item);
+            subjectOngoingCount++;
+            console.log(`   -> Found Ongoing: [${item.subject}] ${item.title} (Due: ${item.dueDateOnly || item.dueDate.split('T')[0]})`);
+          }
+        }
+      }
+
+      console.log(`[Browser Scraper] >>> Subject: "${subjectHeader}" (DOM) -> Found ${subjectOngoingCount} ongoing assignment(s).`);
+      return itemsCollected;
+    };
+
+    const resolveApiUrlForSubject = (subMeta, origin) => {
+      if (subMeta.directApiUrl) {
+        return subMeta.directApiUrl.startsWith('http')
+          ? subMeta.directApiUrl
+          : `${origin}${subMeta.directApiUrl.startsWith('/') ? '' : '/'}${subMeta.directApiUrl}`;
+      }
+      const hintByCode = subMeta.subjectCode ? subjectHintsMap.get(`code:${normalizeMatchKey(subMeta.subjectCode)}`) : null;
+      const hintByName = subMeta.subjectName ? subjectHintsMap.get(`name:${normalizeMatchKey(subMeta.subjectName)}`) : null;
+      const hint = hintByCode || hintByName;
+      if (hint && hint.directApiUrl) {
+        return hint.directApiUrl.startsWith('http')
+          ? hint.directApiUrl
+          : `${origin}${hint.directApiUrl.startsWith('/') ? '' : '/'}${hint.directApiUrl}`;
+      }
+      const resolvedId = subMeta.subjectId || hint?.subjectId;
+      if (resolvedId && discoveredTemplateHolder.urlTemplate) {
+        const built = discoveredTemplateHolder.urlTemplate.replace('{SUBJECT_ID}', encodeURIComponent(resolvedId));
+        return built.startsWith('http') ? built : `${origin}${built.startsWith('/') ? '' : '/'}${built}`;
+      }
+      return null;
+    };
+
+    const fetchSubjectViaApi = async (subMeta, origin) => {
+      if (abortController.signal.aborted || typeof page.request?.get !== 'function') {
+        return { ok: false, items: [] };
+      }
+      const apiUrl = resolveApiUrlForSubject(subMeta, origin);
+      if (!apiUrl) {
+        return { ok: false, items: [] };
+      }
+      try {
+        const resp = await page.request.get(apiUrl, {
+          headers: { Accept: 'application/json', ...capturedAuthHeaders },
+          timeout: 15000,
+        });
+        if (!resp || (typeof resp.ok === 'function' && !resp.ok())) {
+          return { ok: false, items: [] };
+        }
+        const payload = await resp.json().catch(() => null);
+        if (!payload) return { ok: false, items: [] };
+
+        const converted = convertApiRecordsToDeadlines(payload, subMeta, url, origin);
+        if (converted.ok && converted.items.length === 0 && subMeta.ongoingCount > 0) {
+          // Safeguard: card reported Ongoing > 0, so fall back to DOM if API returned empty
+          return { ok: false, items: [] };
+        }
+        if (converted.ok) {
+          console.log(
+            `[Browser Scraper] >>> Subject: "${subMeta.subjectHeader}" (API) -> Found ${converted.items.length} ongoing assignment(s).`
+          );
+        }
+        return converted;
+      } catch (apiErr) {
+        console.warn(`[Browser Scraper] Direct API fetch failed for ${subMeta.subjectHeader} (${apiErr.message}); will use DOM fallback.`);
+        return { ok: false, items: [] };
+      }
+    };
 
     const executeCore = async () => {
       console.log(`[Browser Scraper] Memory RSS (start): ${formatRssMb()} MB`);
@@ -1033,6 +1363,20 @@ async function scrapeAssignments(customPageOrOptions = null, customUrlOrOptions 
 
       console.log('[Browser Scraper] Waiting for Sidus subject cards to load...');
       await ensureSidusLoadedAndAuthenticated(page, url);
+      if (abortController.signal.aborted) throw abortController.signal.reason || new Error('Aborted');
+
+      // Capture token from browser localStorage if Sidus stores JWT outside captured request headers
+      try {
+        const storedToken = await page.evaluate(() => {
+          return window.localStorage?.getItem('token') ||
+            window.localStorage?.getItem('access_token') ||
+            window.localStorage?.getItem('authToken') ||
+            null;
+        }).catch(() => null);
+        if (storedToken && !capturedAuthHeaders.authorization) {
+          capturedAuthHeaders.authorization = storedToken.startsWith('Bearer ') ? storedToken : `Bearer ${storedToken}`;
+        }
+      } catch (_) {}
 
       const screenshotsDir = config.paths.screenshots;
       if (!fs.existsSync(screenshotsDir)) {
@@ -1040,126 +1384,208 @@ async function scrapeAssignments(customPageOrOptions = null, customUrlOrOptions 
       }
       await page.screenshot({ path: path.join(screenshotsDir, 'debug_scrape.png'), fullPage: true });
 
-      // If an inner assessment table is open on page load, navigate back to cards
       if ((await page.locator('table tbody tr').count()) > 0) {
         console.log('[Browser Scraper] Inner table view detected on load. Navigating to subject cards list...');
         await navigateBackToSubjectCards(page, url);
       }
 
-      // Scroll to reveal all subject cards (handling any lazy loading / infinite scroll)
-      for (let s = 0; s < 4; s++) {
-        await page.evaluate(() => window.scrollBy(0, 500));
-        await page.waitForTimeout(300);
-      }
+      // Fast bounded scroll to trigger lazy subject cards without excessive idle sleeps
+      await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+      await page.waitForTimeout(250);
       await page.evaluate(() => window.scrollTo(0, 0));
-      await page.waitForTimeout(500);
+      await page.waitForTimeout(200);
+
+      if (pendingApiReads.size > 0) {
+        await Promise.allSettled([...pendingApiReads]);
+      }
 
       const viewButtons = page.getByText(/View assessments/i);
       const totalSubjects = await viewButtons.count();
       console.log(`[Browser Scraper] Found ${totalSubjects} subject card(s) on Sidus.`);
 
+      const origin = new URL(url).origin;
+      const cardsMeta = [];
       for (let i = 0; i < totalSubjects; i++) {
-        let subjectHeader = `Subject_${i + 1}`;
-        let subjectOngoingCount = 0;
+        if (abortController.signal.aborted) throw abortController.signal.reason || new Error('Aborted');
+        const buttonEl = viewButtons.nth(i);
+        const cardText = await getSubjectCardText(buttonEl);
+        const cardLines = cardText.split('\n').map((s) => s.trim()).filter(Boolean);
+        const subjectHeader = cardLines[0] && !/View assessments/i.test(cardLines[0]) ? cardLines[0] : `Subject_${i + 1}`;
+        const headerParts = subjectHeader.split(' - ');
+        const subjectCode = headerParts.length > 1 ? headerParts[0].trim() : '';
+        const subjectName = headerParts.length > 1 ? headerParts.slice(1).join(' - ').trim() : subjectHeader;
+        const ongoingIdx = cardLines.findIndex((l) => /^Ongoing$/i.test(l));
+        const ongoingCount = ongoingIdx > 0 ? parseInt(cardLines[ongoingIdx - 1], 10) : 1;
+
+        const domAttrs = await buttonEl
+          .evaluate((el) => {
+            const root = el.closest('[data-subject-id], [data-course-id], a') || el.parentElement;
+            return {
+              subjectId: root?.getAttribute('data-subject-id') || root?.getAttribute('data-course-id') || root?.getAttribute('data-id') || null,
+              href: root?.getAttribute('href') || null,
+              apiUrl: root?.getAttribute('data-api-url') || null,
+            };
+          })
+          .catch(() => ({}));
+
+        let parsedSubjectId = domAttrs?.subjectId || null;
+        if (!parsedSubjectId && domAttrs?.href) {
+          const hrefMatch = String(domAttrs.href).match(/\/(?:subjects|courses|assessments)\/([^/?#]+)/i);
+          if (hrefMatch) parsedSubjectId = hrefMatch[1];
+        }
+
+        cardsMeta.push({
+          index: i,
+          subjectHeader,
+          subjectCode,
+          subjectName,
+          ongoingCount,
+          subjectId: parsedSubjectId,
+          directApiUrl: domAttrs?.apiUrl || null,
+        });
+      }
+
+      // Immediately skip all 0 Ongoing subjects with zero clicks, waits, or back-navigations
+      const activeSubjects = [];
+      for (const meta of cardsMeta) {
+        if (meta.ongoingCount === 0) {
+          console.log(`[Browser Scraper] Skipping ${meta.subjectHeader} (0 Ongoing assessments).`);
+          console.log(`[Browser Scraper] >>> Subject: "${meta.subjectHeader}" -> Found 0 ongoing assignment(s).`);
+        } else {
+          activeSubjects.push(meta);
+        }
+      }
+
+      let subjectsFailed = 0;
+      const domFallbackSubjects = [];
+
+      // Fast path: Concurrent direct API JSON fetching (max 3 concurrent) whenever endpoints/template exist
+      const hasDirectApiCapability =
+        typeof page.request?.get === 'function' &&
+        activeSubjects.some((s) => Boolean(resolveApiUrlForSubject(s, origin)));
+
+      if (hasDirectApiCapability && activeSubjects.length > 0) {
+        console.log(
+          `[Browser Scraper] Fetching ${activeSubjects.length} active subject(s) via direct API (concurrency=${API_FETCH_CONCURRENCY})...`
+        );
+        const apiResults = await runWithConcurrency(
+          activeSubjects,
+          API_FETCH_CONCURRENCY,
+          async (meta) => ({ meta, res: await fetchSubjectViaApi(meta, origin) }),
+          abortController.signal
+        );
+
+        for (const entry of apiResults) {
+          if (!entry) continue;
+          if (entry.res && entry.res.ok) {
+            for (const item of entry.res.items) {
+              if (!scrapedDeadlines.some((d) => d.assignmentId === item.assignmentId)) {
+                scrapedDeadlines.push(item);
+              }
+            }
+          } else {
+            domFallbackSubjects.push(entry.meta);
+          }
+        }
+      } else {
+        domFallbackSubjects.push(...activeSubjects);
+      }
+
+      // DOM fallback ONLY for subjects where direct API fetching wasn't available or failed
+      for (let idx = 0; idx < domFallbackSubjects.length; idx++) {
+        if (abortController.signal.aborted) throw abortController.signal.reason || new Error('Aborted');
+
+        const meta = domFallbackSubjects[idx];
+        const remainingDomAfter = domFallbackSubjects.length - 1 - idx;
 
         try {
           let currentViewButtons = page.getByText(/View assessments/i);
           let currentCount = await currentViewButtons.count();
 
-          // If cards aren't ready or count is insufficient, reload cards
-          if (currentCount <= i) {
-            console.log(`[Browser Scraper] Subject cards re-rendering (current: ${currentCount} <= target index: ${i}). Waiting for cards...`);
+          if (currentCount <= meta.index) {
+            console.log(`[Browser Scraper] Subject cards re-rendering (current: ${currentCount} <= target index: ${meta.index}). Waiting for cards...`);
             currentCount = await navigateBackToSubjectCards(page, url);
             currentViewButtons = page.getByText(/View assessments/i);
           }
 
-          if (currentCount <= i) {
-            console.warn(`[Browser Scraper] Card index ${i} exceeds available cards (${currentCount}). Ending loop.`);
-            break;
-          }
-
-          const buttonEl = currentViewButtons.nth(i);
-          await buttonEl.scrollIntoViewIfNeeded().catch(() => {});
-          await page.waitForTimeout(200);
-
-          const cardText = await getSubjectCardText(buttonEl);
-          const cardLines = cardText.split('\n').map((s) => s.trim()).filter(Boolean);
-          subjectHeader = cardLines[0] && !/View assessments/i.test(cardLines[0]) ? cardLines[0] : `Subject_${i + 1}`;
-
-          const ongoingIdx = cardLines.findIndex((l) => /^Ongoing$/i.test(l));
-          const ongoingCount = ongoingIdx > 0 ? parseInt(cardLines[ongoingIdx - 1], 10) : 1;
-
-          if (ongoingCount === 0) {
-            console.log(`[Browser Scraper] Skipping ${subjectHeader} (0 Ongoing assessments).`);
-            console.log(`[Browser Scraper] >>> Subject: "${subjectHeader}" -> Found 0 ongoing assignment(s).`);
+          if (currentCount <= meta.index) {
+            console.warn(`[Browser Scraper] Card index ${meta.index} exceeds available cards (${currentCount}).`);
+            subjectsFailed++;
             continue;
           }
 
-          console.log(`[Browser Scraper] Inspecting ${subjectHeader} (${ongoingCount} Ongoing)...`);
-          await buttonEl.click();
+          const buttonEl = currentViewButtons.nth(meta.index);
+          await buttonEl.scrollIntoViewIfNeeded().catch(() => {});
+          console.log(`[Browser Scraper] Inspecting ${meta.subjectHeader} (${meta.ongoingCount} Ongoing via DOM)...`);
 
-          await page.waitForSelector('table tbody tr', { timeout: 12000 }).catch(() => {});
-          await page.waitForTimeout(1000);
-
-          const tabNames = ['Theory', 'Lab', 'Project'];
-          for (const tabName of tabNames) {
-            const tabButton = page
-              .locator('button, div[role="tab"]')
-              .filter({ hasText: new RegExp(`^${tabName}`, 'i') })
-              .first();
-
-            if ((await tabButton.count()) > 0) {
-              const tabText = (await tabButton.innerText().catch(() => '')).trim();
-              if (new RegExp(`^${tabName}\\s*\\n?\\s*0$`, 'i').test(tabText)) {
-                continue;
-              }
-              await tabButton.click().catch(() => {});
-              await page.waitForTimeout(800);
-            }
-
-            // Scroll table container to bottom to trigger any virtualized/infinite-scroll table rows
-            await page.evaluate(() => {
-              const tableParent = document.querySelector('table')?.parentElement;
-              if (tableParent && tableParent.scrollTo) {
-                tableParent.scrollTo(0, 10000);
-              }
-              window.scrollTo(0, document.body.scrollHeight);
-            });
-            await page.waitForTimeout(600);
-
-            if (pendingApiReads.size > 0) {
-              await Promise.allSettled([...pendingApiReads]);
-            }
-            const items = await extractTableRowsOnCurrentTab(page, tabName, url, i, interceptedApiMap);
-            for (const item of items) {
-              const upsertRes = await db.upsertDeadline(item);
-              item.isNew = upsertRes.isNew;
-              item.dueDateChanged = upsertRes.dueDateChanged;
-              item.oldDueDate = upsertRes.oldDueDate;
-              item.newDueDate = upsertRes.newDueDate;
-
-              if (!scrapedDeadlines.some((d) => d.assignmentId === item.assignmentId)) {
-                scrapedDeadlines.push(item);
-                subjectOngoingCount++;
-                console.log(`   -> Found Ongoing: [${item.subject}] ${item.title} (Due: ${item.dueDateOnly || item.dueDate.split('T')[0]})`);
-              }
+          const domItems = await extractDomSubject(buttonEl, meta.index, meta.subjectHeader);
+          for (const item of domItems) {
+            if (!scrapedDeadlines.some((d) => d.assignmentId === item.assignmentId)) {
+              scrapedDeadlines.push(item);
             }
           }
 
-          // Requirement 3: Add a log line printing each subject name and how many ongoing assignments were found for it
-          console.log(`[Browser Scraper] >>> Subject: "${subjectHeader}" -> Found ${subjectOngoingCount} ongoing assignment(s).`);
+          // After inspecting the 1st DOM subject, check if we newly discovered the per-subject API template!
+          // If so, switch all remaining active subjects immediately to fast concurrent API fetching!
+          if (remainingDomAfter > 0 && typeof page.request?.get === 'function' && discoveredTemplateHolder.urlTemplate) {
+            const remainingSubjects = domFallbackSubjects.slice(idx + 1);
+            const stillCanUseApi = remainingSubjects.some((s) => Boolean(resolveApiUrlForSubject(s, origin)));
+            if (stillCanUseApi) {
+              console.log(
+                `[Browser Scraper] Discovered API template! Fetching remaining ${remainingSubjects.length} subject(s) via direct API...`
+              );
+              const remainingRes = await runWithConcurrency(
+                remainingSubjects,
+                API_FETCH_CONCURRENCY,
+                async (sub) => ({ meta: sub, res: await fetchSubjectViaApi(sub, origin) }),
+                abortController.signal
+              );
+              const newRemainingFallback = [];
+              for (const entry of remainingRes) {
+                if (entry?.res?.ok) {
+                  for (const item of entry.res.items) {
+                    if (!scrapedDeadlines.some((d) => d.assignmentId === item.assignmentId)) {
+                      scrapedDeadlines.push(item);
+                    }
+                  }
+                } else if (entry?.meta) {
+                  newRemainingFallback.push(entry.meta);
+                }
+              }
+              domFallbackSubjects.splice(idx + 1, remainingSubjects.length, ...newRemainingFallback);
+            }
+          }
 
-          // Reliably navigate back to subject cards
-          await navigateBackToSubjectCards(page, url);
+          // Skip unnecessary back-navigation after the last DOM-inspected subject
+          if (idx < domFallbackSubjects.length - 1 && !abortController.signal.aborted) {
+            await navigateBackToSubjectCards(page, url);
+          }
         } catch (subErr) {
-          console.warn(`[Browser Scraper] Warning on subject #${i + 1} (${subjectHeader}):`, subErr.message);
-          console.log(`[Browser Scraper] >>> Subject: "${subjectHeader}" -> Found ${subjectOngoingCount} ongoing assignment(s) (with warnings).`);
-          await navigateBackToSubjectCards(page, url);
+          subjectsFailed++;
+          console.warn(`[Browser Scraper] Warning on subject #${meta.index + 1} (${meta.subjectHeader}):`, subErr.message);
+          console.log(`[Browser Scraper] >>> Subject: "${meta.subjectHeader}" -> Failed DOM inspection.`);
+          if (idx < domFallbackSubjects.length - 1 && !abortController.signal.aborted) {
+            await navigateBackToSubjectCards(page, url);
+          }
         }
       }
 
-      // Reconcile stale PENDING records that were already submitted/closed on Sidus
-      if (totalSubjects > 0) {
+      if (abortController.signal.aborted) {
+        throw abortController.signal.reason || new Error('Scrape aborted before committing snapshot');
+      }
+
+      // Persist collected Ongoing assignments safely into SQLite
+      for (const item of scrapedDeadlines) {
+        const upsertRes = await db.upsertDeadline(item);
+        item.isNew = upsertRes.isNew;
+        item.dueDateChanged = upsertRes.dueDateChanged;
+        item.oldDueDate = upsertRes.oldDueDate;
+        item.newDueDate = upsertRes.newDueDate;
+      }
+
+      // Complete-Snapshot Guard: NEVER mark missing deadlines closed if any subject failed/partial!
+      const isCompleteSnapshot = totalSubjects > 0 && subjectsFailed === 0 && !abortController.signal.aborted;
+      if (isCompleteSnapshot) {
         const activeIds = new Set(scrapedDeadlines.map((d) => d.assignmentId));
         const existingPending = await db.getPendingDeadlines();
         for (const oldRecord of existingPending) {
@@ -1169,10 +1595,14 @@ async function scrapeAssignments(customPageOrOptions = null, customUrlOrOptions 
             console.log(`[Browser Scraper] Synced status: "${oldRecord.title}" is no longer Ongoing on Sidus (marked closed).`);
           }
         }
+      } else if (subjectsFailed > 0) {
+        console.warn(
+          `[Browser Scraper] Partial scrape (${subjectsFailed} subject(s) failed); skipped closing missing deadlines to protect cached snapshot.`
+        );
       }
 
       console.log(`[Browser Scraper] Successfully scraped ${scrapedDeadlines.length} Ongoing assignment(s) from portal.`);
-      await db.recordAuditLog('SCRAPE_DEADLINES', { count: scrapedDeadlines.length });
+      await db.recordAuditLog('SCRAPE_DEADLINES', { count: scrapedDeadlines.length, subjectsFailed });
       return scrapedDeadlines;
     };
 
@@ -1483,4 +1913,7 @@ module.exports = {
   normalizeDateValue,
   extractAssessmentDatesFromApiPayload,
   lookupApiDatesForRow,
+  convertApiRecordsToDeadlines,
+  runWithConcurrency,
+  DEFAULT_SCRAPE_TIMEOUT_MS,
 };

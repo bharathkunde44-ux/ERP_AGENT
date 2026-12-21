@@ -282,9 +282,9 @@ async function runTests() {
     console.log('✅ Test 3 Passed: skipQueue=true completely prevented queueing ephemeral progress replies.\n');
 
     // ------------------------------------------------------------------
-    // Test 4: Rapid Concurrent Status Calls Deduplicate In-Flight "Syncing..." Notice
+    // Test 4: Rapid Concurrent Status Calls Deduplicate In-Flight Cold-Start Notice
     // ------------------------------------------------------------------
-    console.log('Test 4: Verifying rapid concurrent Status calls emit "Syncing..." only ONCE per channel...');
+    console.log('Test 4: Verifying rapid concurrent Status calls emit "Fresh restart..." only ONCE per channel...');
     await db.closeDb();
     if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
     await db.initDb(tempDbPath);
@@ -310,15 +310,18 @@ async function runTests() {
       handleWhatsAppCommand('status'),
       handleWhatsAppCommand('status'),
     ]);
+    await orchestrator.waitForColdStartStatusDelivery();
 
-    const syncingReplies = whatsappApiPayloads.filter((m) => m.includes('Syncing latest deadlines'));
+    const coldStartNotices = whatsappApiPayloads.filter((m) => m.includes('Fresh restart'));
+    const deliveredLists = whatsappApiPayloads.filter((m) => m.includes('Sidus ERP Deadlines Status'));
     assert.strictEqual(scrapeRuns, 1, `Expected 1 live scrape across 3 rapid status calls, got ${scrapeRuns}`);
     assert.strictEqual(
-      syncingReplies.length,
+      coldStartNotices.length,
       1,
-      `Rapid concurrent status calls must emit "Syncing..." ONLY ONCE, got ${syncingReplies.length}`
+      `Rapid concurrent status calls must emit "Fresh restart..." ONLY ONCE, got ${coldStartNotices.length}`
     );
-    console.log('✅ Test 4 Passed: 3 rapid Status calls triggered 1 scrape and emitted 1 "Syncing..." reply.\n');
+    assert.strictEqual(deliveredLists.length, 1, 'Should push the restored deadline list cleanly once');
+    console.log('✅ Test 4 Passed: 3 rapid Status calls triggered 1 scrape, emitted 1 notice, and pushed 1 list.\n');
 
     console.log('🎉 All Message Chunking, Compact Status & Ephemeral Queue Tests Passed!');
   } finally {

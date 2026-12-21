@@ -980,7 +980,8 @@ function formatIstShort(dateInput) {
  */
 function buildDeadlinesStatusReport(pending = [], options = {}) {
   if (!pending || pending.length === 0) {
-    return '🎉 *All Caught Up!* No pending deadlines found on Sidus ERP.';
+    const emptyBase = '🎉 *All Caught Up!* No pending deadlines found on Sidus ERP.';
+    return options.footerNote ? `${emptyBase}\n\n${options.footerNote}` : emptyBase;
   }
 
   const nowMs = options.nowMs !== undefined ? options.nowMs : Date.now();
@@ -1064,6 +1065,10 @@ function buildDeadlinesStatusReport(pending = [], options = {}) {
 
   if (options.tipText) {
     report += `\n💡 _Tip: ${options.tipText}_`;
+  }
+
+  if (options.footerNote) {
+    report += `\n\n${options.footerNote}`;
   }
 
   return report;

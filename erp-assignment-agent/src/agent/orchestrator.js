@@ -387,14 +387,17 @@ async function runHeuristicDecisionEngine({
   return results;
 }
 
-const DEFAULT_CYCLE_TIMEOUT_MS = 120000;
-const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 90000;
+const DEFAULT_CYCLE_TIMEOUT_MS = 270000;
+const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 270000;
 
 let isCycleRunning = false;
 let activeCycleToken = 0;
 let activeScanPromise = null;
 let coldStartSyncPromise = null;
 let inFlightSyncNoticeChannels = new Set();
+const coldStartStatusWaiters = new Map();
+const attachedColdStartPromises = new WeakSet();
+let coldStartDeliveryPromise = null;
 let isStartupScanRunning = false;
 let startupScanPromise = null;
 let lastSyncedAt = null;
@@ -462,6 +465,8 @@ function resetSyncStateForTesting() {
   startupScanPromise = null;
   activeScanPromise = null;
   coldStartSyncPromise = null;
+  coldStartDeliveryPromise = null;
+  coldStartStatusWaiters.clear();
   inFlightSyncNoticeChannels.clear();
   activeCycleToken = 0;
   isCycleRunning = false;
@@ -469,6 +474,155 @@ function resetSyncStateForTesting() {
   lastCycleStartedAt = null;
   lastCycleFinishedAt = null;
   lastCycleError = null;
+}
+
+function waitForColdStartStatusDelivery() {
+  return coldStartDeliveryPromise || Promise.resolve();
+}
+
+function scheduleColdStartStatusDelivery(targetPromise) {
+  if (!targetPromise || attachedColdStartPromises.has(targetPromise)) {
+    return coldStartDeliveryPromise;
+  }
+  attachedColdStartPromises.add(targetPromise);
+
+  const deliveryWork = (async () => {
+    let scanError = null;
+    try {
+      const result = await targetPromise;
+      if (result && (result.error || result.scrapeError || result.status === 'FAILED')) {
+        scanError = result.error || result.scrapeError || 'Sidus scrape failed';
+      }
+    } catch (err) {
+      scanError = err?.message || 'Sidus sync failed';
+    } finally {
+      if (coldStartSyncPromise === targetPromise) {
+        coldStartSyncPromise = null;
+      }
+    }
+
+    const waiters = Array.from(coldStartStatusWaiters.values());
+    coldStartStatusWaiters.clear();
+    inFlightSyncNoticeChannels.clear();
+
+    if (waiters.length === 0) return;
+
+    const freshPending = await db.getPendingDeadlines().catch(() => []);
+    for (const waiter of waiters) {
+      try {
+        const msg = scanError
+          ? notifier.buildSyncErrorStatusReport(scanError, freshPending, {
+              tipText: waiter.tipText,
+              showAll: waiter.showAll,
+            })
+          : notifier.buildDeadlinesStatusReport(freshPending, {
+              tipText: waiter.tipText,
+              showAll: waiter.showAll,
+            });
+        await waiter.sendReply(msg, { skipQueue: false });
+      } catch (notifyErr) {
+        console.error('[Cold-Start Status Push Error]:', notifyErr.message);
+      }
+    }
+  })();
+
+  coldStartDeliveryPromise = deliveryWork.finally(() => {
+    if (coldStartDeliveryPromise === deliveryWork) {
+      coldStartDeliveryPromise = null;
+    }
+  });
+
+  return coldStartDeliveryPromise;
+}
+
+/**
+ * Handles "status" / "/status" / "status all" instantly without blocking on background scrapes.
+ * - If SQLite has >= 1 cached deadline, replies in <1s (adding a "Refreshing in background..." footer if scanning).
+ * - Only when SQLite has 0 rows (fresh cold start), replies immediately with a non-queued notice
+ *   and pushes the full deadline list automatically when the initial scan completes.
+ */
+async function handleStatusRequest({
+  channel = 'whatsapp',
+  showAll = false,
+  tipText = '',
+  sendReply,
+  dryRun = false,
+} = {}) {
+  await db.initDb();
+  const allDeadlines = await db.getAllDeadlines();
+  const pending = await db.getPendingDeadlines();
+  const syncState = getSyncState();
+  const isRefreshing = Boolean(
+    syncState.isCycleRunning ||
+      syncState.isStartupScanRunning ||
+      startupScanPromise ||
+      activeScanPromise ||
+      coldStartSyncPromise
+  );
+
+  // 1. Instant reply whenever >= 1 cached deadline row exists in SQLite
+  if (Array.isArray(allDeadlines) && allDeadlines.length > 0) {
+    const report = notifier.buildDeadlinesStatusReport(pending, {
+      tipText,
+      showAll,
+      footerNote: isRefreshing ? '🔄 Refreshing in background...' : '',
+    });
+    await sendReply(report, { skipQueue: false });
+    return {
+      mode: isRefreshing ? 'CACHED_WHILE_REFRESHING' : 'CACHED',
+      pendingCount: pending.length,
+      error: null,
+    };
+  }
+
+  // 2. Empty DB after an already-completed clean sync -> immediate All Caught Up reply
+  if (!isRefreshing && lastSyncedAt !== null) {
+    const report = notifier.buildDeadlinesStatusReport([], { tipText, showAll });
+    await sendReply(report, { skipQueue: false });
+    return { mode: 'EMPTY_AFTER_SYNC', pendingCount: 0, error: null };
+  }
+
+  // 3. Fresh cold start (0 rows): instant non-blocking notice + automatic push on completion
+  const channelKey = String(channel || 'default');
+  const coldStartNotice =
+    "⏳ Fresh restart—first Sidus scan is running. I'll send the full deadline list as soon as it finishes.";
+
+  const shouldSendNotice = !inFlightSyncNoticeChannels.has(channelKey);
+  if (shouldSendNotice) {
+    inFlightSyncNoticeChannels.add(channelKey);
+    await sendReply(coldStartNotice, { skipQueue: true });
+  }
+
+  const waiterKey = `${channelKey}:${showAll ? 'all' : 'compact'}`;
+  if (!coldStartStatusWaiters.has(waiterKey)) {
+    coldStartStatusWaiters.set(waiterKey, {
+      channel: channelKey,
+      showAll,
+      tipText,
+      sendReply,
+    });
+  }
+
+  let targetPromise = startupScanPromise || activeScanPromise || coldStartSyncPromise;
+  if (!targetPromise) {
+    targetPromise = Promise.resolve().then(() =>
+      module.exports.runAgentCycle({
+        dryRun,
+        isInitialBoot: true,
+      })
+    );
+    coldStartSyncPromise = targetPromise;
+    targetPromise.catch(() => {});
+  }
+
+  scheduleColdStartStatusDelivery(targetPromise);
+
+  return {
+    mode: 'COLD_START_PENDING',
+    noticeSent: shouldSendNotice,
+    pendingCount: 0,
+    error: null,
+  };
 }
 
 /**
@@ -657,6 +811,7 @@ async function runAgentCycle(options = {}) {
     cycleTimeoutMs = null,
   } = options;
   const effectiveTimeoutMs = getEffectiveCycleTimeoutMs(cycleTimeoutMs || timeoutMs);
+  const scraperTimeoutMs = Math.min(effectiveTimeoutMs, 210000);
 
   if (isCycleRunning) {
     console.log(
@@ -677,6 +832,7 @@ async function runAgentCycle(options = {}) {
   let scrapeError = null;
   let fatalError = null;
   let lockReleased = false;
+  let groqInvokedThisCycle = false;
 
   const releaseCycleLocks = () => {
     if (lockReleased) return;
@@ -708,7 +864,7 @@ async function runAgentCycle(options = {}) {
 
     // 1. Scrape latest deadlines from ERP portal
     try {
-      await erp.scrapeDeadlines({ portalUrl: config.erp.portalUrl, timeoutMs: effectiveTimeoutMs });
+      await erp.scrapeDeadlines({ portalUrl: config.erp.portalUrl, timeoutMs: scraperTimeoutMs });
       lastSyncedAt = new Date().toISOString();
     } catch (err) {
       scrapeError = err?.message || 'Sidus portal scrape failed';
@@ -904,7 +1060,12 @@ async function runAgentCycle(options = {}) {
       };
     }
 
-    // 6. Single-Turn Ultra-Compact Groq Brain (strictly for candidate file verification & auto-submission)
+    // 6. Single-Turn Ultra-Compact Groq Brain (strictly for candidate file verification & auto-submission; once per cycle)
+    if (groqInvokedThisCycle) {
+      console.warn('[Agent Brain] Duplicate Groq initialization prevented within single cycle.');
+      return { status: scrapeError ? 'COMPLETED_WITH_SCRAPE_ERROR' : 'COMPLETED', groqInvoked: true, executedActions };
+    }
+    groqInvokedThisCycle = true;
     console.log(`[Agent Brain] Initializing Groq Brain with model: ${config.groq.model}`);
     const groq = options.groqClient || module.exports.createGroqClient(config.groq.apiKey);
 
@@ -1099,6 +1260,8 @@ module.exports = {
   processDeterministicMissingFileWarnings,
   checkAndNotifyDeadlineMilestones,
   checkDeadlineMilestonesFromDb,
+  handleStatusRequest,
+  waitForColdStartStatusDelivery,
   ensureDeadlinesSyncedOnColdStart,
   waitForActiveScan,
   setStartupScanState,
