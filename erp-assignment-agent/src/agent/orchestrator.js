@@ -387,15 +387,59 @@ async function runHeuristicDecisionEngine({
   return results;
 }
 
+const DEFAULT_CYCLE_TIMEOUT_MS = 120000;
+const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 90000;
+
 let isCycleRunning = false;
-let activeCyclePromise = null;
+let activeCycleToken = 0;
+let activeScanPromise = null;
 let isStartupScanRunning = false;
 let startupScanPromise = null;
 let lastSyncedAt = null;
+let lastCycleStartedAt = null;
+let lastCycleFinishedAt = null;
+let lastCycleError = null;
+
+function formatDurationLabel(ms) {
+  return ms < 1000 ? `${ms}ms` : `${Math.round(ms / 1000)}s`;
+}
+
+function getEffectiveCycleTimeoutMs(overrideMs = null) {
+  const configured = Number(overrideMs || config.agent?.cycleTimeoutMs);
+  return configured > 0 ? configured : DEFAULT_CYCLE_TIMEOUT_MS;
+}
+
+function getEffectiveStatusWaitTimeoutMs(overrideMs = null) {
+  const configured = Number(overrideMs || config.agent?.statusWaitTimeoutMs);
+  return configured > 0 ? configured : DEFAULT_STATUS_WAIT_TIMEOUT_MS;
+}
+
+function withTimeout(promise, timeoutMs, message) {
+  if (!timeoutMs || timeoutMs <= 0) return promise;
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(message));
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
 
 function setStartupScanState(running, promise = null) {
   isStartupScanRunning = Boolean(running);
-  startupScanPromise = running ? promise : null;
+  if (running) {
+    startupScanPromise = promise || startupScanPromise;
+    if (promise) {
+      activeScanPromise = promise;
+    }
+  } else {
+    if (startupScanPromise && activeScanPromise === startupScanPromise) {
+      activeScanPromise = null;
+    }
+    startupScanPromise = null;
+  }
 }
 
 function getSyncState() {
@@ -403,264 +447,437 @@ function getSyncState() {
     isStartupScanRunning,
     isCycleRunning,
     lastSyncedAt,
+    last_cycle_started_at: lastCycleStartedAt,
+    last_cycle_finished_at: lastCycleFinishedAt,
+    last_cycle_error: lastCycleError,
+    hasActivePromise: Boolean(startupScanPromise || activeScanPromise),
   };
 }
 
 function resetSyncStateForTesting() {
   isStartupScanRunning = false;
   startupScanPromise = null;
-  activeCyclePromise = null;
+  activeScanPromise = null;
+  activeCycleToken = 0;
   isCycleRunning = false;
   lastSyncedAt = null;
+  lastCycleStartedAt = null;
+  lastCycleFinishedAt = null;
+  lastCycleError = null;
 }
 
 /**
- * Ensures deadines are synced before serving a "status" request on a cold-start container.
- * Awaits any in-progress startup recovery scan or runs an immediate scrape + alert evaluation
- * if the database has 0 deadlines and no initial sync has completed yet.
+ * Awaits the currently active startup scan or agent cycle with a bounded timeout
+ * (and guarantees lock cleanup if the wait exceeds the hard timeout).
+ */
+async function waitForActiveScan({ timeoutMs = null } = {}) {
+  const effectiveWaitMs = getEffectiveStatusWaitTimeoutMs(timeoutMs);
+  const targetPromise = startupScanPromise || activeScanPromise;
+  if (!targetPromise) {
+    return {
+      waited: false,
+      status: lastCycleError ? 'FAILED' : 'IDLE',
+      executedActions: [],
+      error: lastCycleError,
+    };
+  }
+
+  try {
+    const result = await withTimeout(
+      Promise.resolve(targetPromise),
+      effectiveWaitMs,
+      `Active Sidus scan timed out after ${formatDurationLabel(effectiveWaitMs)}`
+    );
+    if (result && (result.error || result.scrapeError || result.status === 'FAILED')) {
+      return {
+        waited: true,
+        status: result.status || 'FAILED',
+        executedActions: result.executedActions || [],
+        error: result.error || result.scrapeError,
+      };
+    }
+    return {
+      waited: true,
+      status: result?.status || 'COMPLETED',
+      executedActions: result?.executedActions || [],
+      error: null,
+    };
+  } catch (err) {
+    const errMsg = err?.message || 'Active Sidus scan failed';
+    lastCycleError = errMsg;
+    lastCycleFinishedAt = new Date().toISOString();
+    if (/timed out/i.test(errMsg)) {
+      activeCycleToken++;
+      isCycleRunning = false;
+      isStartupScanRunning = false;
+      startupScanPromise = null;
+      activeScanPromise = null;
+      await db
+        .setCycleDiagnostics({
+          lastCycleFinishedAt,
+          lastCycleError: errMsg,
+        })
+        .catch(() => {});
+    }
+    return {
+      waited: true,
+      status: 'FAILED',
+      executedActions: [],
+      error: errMsg,
+    };
+  }
+}
+
+/**
+ * Ensures deadlines are synced before serving a "status" request on a cold-start container.
+ * Awaits any in-progress startup recovery scan / cycle with a bounded timeout (never starts a second overlap),
+ * or runs an immediate scrape + alert evaluation if the database has 0 deadlines and no sync completed yet.
  */
 async function ensureDeadlinesSyncedOnColdStart({
   onSyncStart = null,
   dryRun = false,
+  timeoutMs = null,
 } = {}) {
+  const effectiveWaitMs = getEffectiveStatusWaitTimeoutMs(timeoutMs);
   await db.initDb();
   const allDeadlines = await db.getAllDeadlines();
   const hasAnyDeadlines = Array.isArray(allDeadlines) && allDeadlines.length > 0;
+  const sharedPromise = startupScanPromise || activeScanPromise;
   const needsSync =
     isStartupScanRunning ||
     isCycleRunning ||
+    Boolean(sharedPromise) ||
     (!hasAnyDeadlines && lastSyncedAt === null);
 
   if (!needsSync) {
-    return { synced: false, reason: 'ALREADY_SYNCED', lastSyncedAt };
+    return { synced: false, reason: 'ALREADY_SYNCED', lastSyncedAt, error: null };
   }
 
   if (typeof onSyncStart === 'function') {
     await onSyncStart();
   }
 
-  if (isStartupScanRunning && startupScanPromise) {
-    await startupScanPromise;
-    return { synced: true, reason: 'AWAITED_STARTUP_SCAN', lastSyncedAt };
-  }
+  try {
+    const targetPromise =
+      sharedPromise ||
+      module.exports.runAgentCycle({
+        dryRun,
+        isInitialBoot: !hasAnyDeadlines,
+        timeoutMs: effectiveWaitMs,
+      });
 
-  if (isCycleRunning && activeCyclePromise) {
-    await activeCyclePromise;
-    return { synced: true, reason: 'AWAITED_ACTIVE_CYCLE', lastSyncedAt };
-  }
+    const result = await withTimeout(
+      Promise.resolve(targetPromise),
+      effectiveWaitMs,
+      `Sidus sync timed out after ${formatDurationLabel(effectiveWaitMs)}`
+    );
 
-  await module.exports.runAgentCycle({ dryRun, isInitialBoot: !hasAnyDeadlines });
-  return { synced: true, reason: 'TRIGGERED_COLD_START_SYNC', lastSyncedAt };
+    if (result && (result.error || result.scrapeError || result.status === 'FAILED')) {
+      const errMsg = result.error || result.scrapeError || 'Sidus scrape failed';
+      return {
+        synced: false,
+        reason: 'SYNC_ERROR',
+        error: errMsg,
+        lastSyncedAt,
+        result,
+      };
+    }
+
+    return {
+      synced: true,
+      reason: sharedPromise ? 'AWAITED_ACTIVE_SCAN' : 'TRIGGERED_COLD_START_SYNC',
+      lastSyncedAt,
+      error: null,
+      result,
+    };
+  } catch (err) {
+    const errMsg = err?.message || 'Sidus sync failed';
+    lastCycleError = errMsg;
+    lastCycleFinishedAt = new Date().toISOString();
+    if (/timed out/i.test(errMsg)) {
+      activeCycleToken++;
+      isCycleRunning = false;
+      isStartupScanRunning = false;
+      startupScanPromise = null;
+      activeScanPromise = null;
+      await db
+        .setCycleDiagnostics({
+          lastCycleFinishedAt,
+          lastCycleError: errMsg,
+        })
+        .catch(() => {});
+    }
+    return {
+      synced: false,
+      reason: 'SYNC_FAILED',
+      error: errMsg,
+      lastSyncedAt,
+    };
+  }
 }
 
 /**
  * Main Autonomous Orchestration Cycle
  */
 async function runAgentCycle(options = {}) {
-  const { dryRun = false, isInitialBoot = false } = options;
+  const {
+    dryRun = false,
+    isInitialBoot = false,
+    timeoutMs = null,
+    cycleTimeoutMs = null,
+  } = options;
+  const effectiveTimeoutMs = getEffectiveCycleTimeoutMs(cycleTimeoutMs || timeoutMs);
 
   if (isCycleRunning) {
     console.log(
-      '\n[Agent Brain] ⚠️ A cycle is already actively running. Skipping concurrent trigger to protect browser session.'
+      '\n[Agent Brain] ⚠️ A cycle is already actively running. Sharing active cycle promise instead of launching a second browser.'
     );
-    return { status: 'ALREADY_RUNNING', message: 'A cycle is already in progress.' };
+    return {
+      status: 'ALREADY_RUNNING',
+      message: 'A cycle is already in progress.',
+      activePromise: activeScanPromise,
+    };
   }
 
+  const runToken = ++activeCycleToken;
   isCycleRunning = true;
+  lastCycleStartedAt = new Date().toISOString();
+  lastCycleError = null;
 
-  activeCyclePromise = (async () => {
-  try {
+  let scrapeError = null;
+  let fatalError = null;
+  let lockReleased = false;
+
+  const releaseCycleLocks = () => {
+    if (lockReleased) return;
+    lockReleased = true;
+    if (activeCycleToken === runToken) {
+      isCycleRunning = false;
+      activeScanPromise = null;
+    }
+  };
+
+  const executeCycleBody = async () => {
     console.log('\n' + '='.repeat(60));
-    console.log(`AUTONOMOUS AGENT CYCLE STARTED [${new Date().toISOString()}]`);
+    console.log(`AUTONOMOUS AGENT CYCLE STARTED [${lastCycleStartedAt}]`);
     console.log(`Mode: ${dryRun ? 'DRY-RUN (SIMULATION)' : 'LIVE EXECUTION'}`);
     console.log('='.repeat(60));
 
-  await db.initDb();
-  await db.recordAuditLog('CYCLE_START', { dryRun, isInitialBoot });
+    await db.initDb();
+    await db.setCycleDiagnostics({
+      lastCycleStartedAt,
+      lastCycleError: '',
+    });
+    await db.recordAuditLog('CYCLE_START', { dryRun, isInitialBoot });
 
-  // Snapshot existing assignments BEFORE scraping to detect NEW_ASSIGNMENT & DEADLINE_UPDATED
-  const existingDeadlines = await db.getAllDeadlines();
-  const existingMap = new Map(existingDeadlines.map((r) => [r.assignment_id, r]));
-  const isFreshContainerSeed = Boolean(isInitialBoot || existingMap.size === 0);
+    // Snapshot existing assignments BEFORE scraping to detect NEW_ASSIGNMENT & DEADLINE_UPDATED
+    const existingDeadlines = await db.getAllDeadlines();
+    const existingMap = new Map(existingDeadlines.map((r) => [r.assignment_id, r]));
+    const isFreshContainerSeed = Boolean(isInitialBoot || existingMap.size === 0);
 
-  // 1. Scrape latest deadlines from ERP portal
-  try {
-    await erp.scrapeDeadlines({ portalUrl: config.erp.portalUrl });
-    lastSyncedAt = new Date().toISOString();
-  } catch (err) {
-    console.warn(`[Browser Scraper] Note: Scrape step had issue (${err.message}). Continuing with existing DB records.`);
-  }
+    // 1. Scrape latest deadlines from ERP portal
+    try {
+      await erp.scrapeDeadlines({ portalUrl: config.erp.portalUrl, timeoutMs: effectiveTimeoutMs });
+      lastSyncedAt = new Date().toISOString();
+    } catch (err) {
+      scrapeError = err?.message || 'Sidus portal scrape failed';
+      console.warn(`[Browser Scraper] Note: Scrape step had issue (${scrapeError}). Checking cached DB records...`);
+    }
 
-  // 2. Fetch pending deadlines from DB
-  const pendingDeadlines = await db.getPendingDeadlines();
-  console.log(`[Agent Brain] Found ${pendingDeadlines.length} pending assignment(s) in database.`);
+    // 2. Fetch pending deadlines from DB
+    const pendingDeadlines = await db.getPendingDeadlines();
+    console.log(`[Agent Brain] Found ${pendingDeadlines.length} pending assignment(s) in database.`);
 
-  // 2b. During regular scheduled cycles (not fresh recovery boot), detect NEW_ASSIGNMENT and DEADLINE_UPDATED
-  const eventActions = [];
-  if (!isFreshContainerSeed && pendingDeadlines.length > 0) {
-    for (const asgt of pendingDeadlines) {
-      const prev = existingMap.get(asgt.assignment_id);
+    // 2b. During regular scheduled cycles (not fresh recovery boot), detect NEW_ASSIGNMENT and DEADLINE_UPDATED
+    const eventActions = [];
+    if (!isFreshContainerSeed && pendingDeadlines.length > 0 && !scrapeError) {
+      for (const asgt of pendingDeadlines) {
+        const prev = existingMap.get(asgt.assignment_id);
 
-      if (!prev) {
-        console.log(`[New Assignment Detected] [${asgt.subject}] ${asgt.title} (${asgt.assignment_id})`);
-        const notifyRes = await notifier.notifyNewAssignment(asgt);
-        if (notifyRes && !notifyRes.skipped) {
-          eventActions.push({ action: 'NEW_ASSIGNMENT', assignmentId: asgt.assignment_id });
-        }
-      } else if (prev.due_date && asgt.due_date) {
-        const oldMs = new Date(prev.due_date).getTime();
-        const newMs = new Date(asgt.due_date).getTime();
-        const changed = !Number.isNaN(oldMs) && !Number.isNaN(newMs)
-          ? oldMs !== newMs
-          : prev.due_date !== asgt.due_date;
+        if (!prev) {
+          console.log(`[New Assignment Detected] [${asgt.subject}] ${asgt.title} (${asgt.assignment_id})`);
+          const notifyRes = await notifier.notifyNewAssignment(asgt);
+          if (notifyRes && !notifyRes.skipped) {
+            eventActions.push({ action: 'NEW_ASSIGNMENT', assignmentId: asgt.assignment_id });
+          }
+        } else if (prev.due_date && asgt.due_date) {
+          const oldMs = new Date(prev.due_date).getTime();
+          const newMs = new Date(asgt.due_date).getTime();
+          const changed = !Number.isNaN(oldMs) && !Number.isNaN(newMs)
+            ? oldMs !== newMs
+            : prev.due_date !== asgt.due_date;
 
-        if (changed) {
-          console.log(
-            `[Deadline Updated Detected] [${asgt.subject}] ${asgt.title}: ${prev.due_date} -> ${asgt.due_date}`
-          );
-          await db.clearTimeMilestoneAlerts(asgt.assignment_id);
-          const updateRes = await notifier.notifyDeadlineUpdated(asgt, prev.due_date, asgt.due_date);
-          if (updateRes && !updateRes.skipped) {
-            eventActions.push({ action: 'DEADLINE_UPDATED', assignmentId: asgt.assignment_id });
+          if (changed) {
+            console.log(
+              `[Deadline Updated Detected] [${asgt.subject}] ${asgt.title}: ${prev.due_date} -> ${asgt.due_date}`
+            );
+            await db.clearTimeMilestoneAlerts(asgt.assignment_id);
+            const updateRes = await notifier.notifyDeadlineUpdated(asgt, prev.due_date, asgt.due_date);
+            if (updateRes && !updateRes.skipped) {
+              eventActions.push({ action: 'DEADLINE_UPDATED', assignmentId: asgt.assignment_id });
+            }
           }
         }
       }
+    } else if (isFreshContainerSeed && pendingDeadlines.length > 0) {
+      console.log('[New Assignment Check] Fresh container / initial boot detected; seeded DB silently without spamming existing assignments.');
     }
-  } else if (isFreshContainerSeed && pendingDeadlines.length > 0) {
-    console.log('[New Assignment Check] Fresh container / initial boot detected; seeded DB silently without spamming existing assignments.');
-  }
 
-  if (pendingDeadlines.length === 0) {
-    console.log('[Agent Brain] No pending assignments requiring action. Cycle finished.');
-    logCycleSummary({ pendingCount: 0, executedActions: [] });
-    await db.recordAuditLog('CYCLE_END', { status: 'NO_PENDING_ASSIGNMENTS' });
-    return { status: 'NO_PENDING_ASSIGNMENTS' };
-  }
-
-  // 3. Scan local assignments folder + list Google Drive candidate files
-  console.log(`[Agent Brain] Scanning local folder: ${config.paths.collegeAssignments}...`);
-  const localFiles = await scanner.scanAssignmentsFolder();
-  console.log(`[Agent Brain] Scanned ${localFiles.length} assignment document(s) (.pdf / .docx).`);
-
-  let driveFiles = [];
-  try {
-    const driveList = await driveSync.listGoogleDriveFiles();
-    if (driveList && Array.isArray(driveList.files)) {
-      driveFiles = driveList.files;
+    if (pendingDeadlines.length === 0) {
+      if (scrapeError) {
+        console.error(`[Agent Brain] Scrape failed (${scrapeError}) with 0 cached deadlines.`);
+        await db.recordAuditLog('CYCLE_END', { status: 'FAILED', error: scrapeError });
+        return {
+          status: 'FAILED',
+          error: scrapeError,
+          scrapeError,
+          executedActions: [],
+        };
+      }
+      console.log('[Agent Brain] No pending assignments requiring action. Cycle finished.');
+      logCycleSummary({ pendingCount: 0, executedActions: [] });
+      await db.recordAuditLog('CYCLE_END', { status: 'NO_PENDING_ASSIGNMENTS' });
+      return { status: 'NO_PENDING_ASSIGNMENTS', executedActions: [] };
     }
-  } catch (driveErr) {
-    console.warn(`[Agent Brain] Note: Could not list Google Drive files (${driveErr.message}).`);
-  }
 
-  const seenNames = new Set(localFiles.map((f) => String(f.filename || '').toLowerCase()));
-  const allCandidateFiles = [
-    ...localFiles.map((f) => ({ ...f, source: 'local' })),
-    ...driveFiles
-      .filter((df) => df && df.name && !seenNames.has(String(df.name).toLowerCase()))
-      .map((df) => ({
-        filename: df.name,
-        filepath: null,
-        driveFileId: df.id,
-        extractedText: '',
-        textSnippet: '',
-        source: 'google_drive',
-      })),
-  ];
+    // 3. Scan local assignments folder + list Google Drive candidate files
+    console.log(`[Agent Brain] Scanning local folder: ${config.paths.collegeAssignments}...`);
+    const localFiles = await scanner.scanAssignmentsFolder();
+    console.log(`[Agent Brain] Scanned ${localFiles.length} assignment document(s) (.pdf / .docx).`);
 
-  if (driveFiles.length > 0) {
-    console.log(`[Agent Brain] Detected ${driveFiles.length} document(s) in Google Drive shared folder.`);
-  }
+    let driveFiles = [];
+    try {
+      const driveList = await driveSync.listGoogleDriveFiles();
+      if (driveList && Array.isArray(driveList.files)) {
+        driveFiles = driveList.files;
+      }
+    } catch (driveErr) {
+      console.warn(`[Agent Brain] Note: Could not list Google Drive files (${driveErr.message}).`);
+    }
 
-  // 4. Deterministic MISSING_FILE_WARNING Loop across ALL FILE UPLOAD deadlines <= 48h (never delegated to LLM)
-  console.log('\n[Agent Brain] Running deterministic missing-file check across all FILE UPLOAD deadlines (<= 48h)...');
-  const missingFileActions = await processDeterministicMissingFileWarnings({
-    deadlines: pendingDeadlines,
-    candidateFiles: allCandidateFiles,
-  });
+    const seenNames = new Set(localFiles.map((f) => String(f.filename || '').toLowerCase()));
+    const allCandidateFiles = [
+      ...localFiles.map((f) => ({ ...f, source: 'local' })),
+      ...driveFiles
+        .filter((df) => df && df.name && !seenNames.has(String(df.name).toLowerCase()))
+        .map((df) => ({
+          filename: df.name,
+          filepath: null,
+          driveFileId: df.id,
+          extractedText: '',
+          textSnippet: '',
+          source: 'google_drive',
+        })),
+    ];
 
-  const executedActions = [...eventActions, ...missingFileActions];
+    if (driveFiles.length > 0) {
+      console.log(`[Agent Brain] Detected ${driveFiles.length} document(s) in Google Drive shared folder.`);
+    }
 
-  // Filter down to open FILE UPLOAD assignments eligible for file verification/submission
-  const fileUploadDeadlines = pendingDeadlines
-    .filter((d) => isFileUploadAssignment(d) && !isAssignmentOpensInFuture(d))
-    .map((d) => ({
-      assignment_id: d.assignment_id,
-      subject: d.subject,
-      title: d.title,
-      due_date: d.due_date,
-      hours_left: Math.round((new Date(d.due_date).getTime() - Date.now()) / (1000 * 60 * 60)),
+    // 4. Deterministic MISSING_FILE_WARNING Loop across ALL FILE UPLOAD deadlines <= 48h (never delegated to LLM)
+    console.log('\n[Agent Brain] Running deterministic missing-file check across all FILE UPLOAD deadlines (<= 48h)...');
+    const missingFileActions = await processDeterministicMissingFileWarnings({
+      deadlines: pendingDeadlines,
+      candidateFiles: allCandidateFiles,
+    });
+
+    const executedActions = [...eventActions, ...missingFileActions];
+
+    // Filter down to open FILE UPLOAD assignments eligible for file verification/submission
+    const fileUploadDeadlines = pendingDeadlines
+      .filter((d) => isFileUploadAssignment(d) && !isAssignmentOpensInFuture(d))
+      .map((d) => ({
+        assignment_id: d.assignment_id,
+        subject: d.subject,
+        title: d.title,
+        due_date: d.due_date,
+        hours_left: Math.round((new Date(d.due_date).getTime() - Date.now()) / (1000 * 60 * 60)),
+      }));
+
+    // 5. Keep Groq LLM strictly for file-to-assignment verification & auto-submission when candidate files exist
+    const hasCandidateFiles = allCandidateFiles.length > 0;
+    const hasGroqKey = Boolean(config.groq.apiKey && config.groq.apiKey !== 'gsk_your_groq_api_key_here');
+
+    if (!hasCandidateFiles || fileUploadDeadlines.length === 0) {
+      console.log(
+        `[Agent Brain] ${!hasCandidateFiles ? 'Zero candidate files in college_assignments/ or Google Drive' : 'No open FILE UPLOAD deadlines'}. Skipping Groq LLM (reserved for file verification & submission).`
+      );
+
+      const remainingPending = await db.getPendingDeadlines();
+      const milestoneAlerts = await checkAndNotifyDeadlineMilestones(remainingPending);
+      if (milestoneAlerts > 0) {
+        executedActions.push({ action: 'DEADLINE_MILESTONE_ALERTS', count: milestoneAlerts });
+      }
+
+      logCycleSummary({
+        pendingCount: pendingDeadlines.length,
+        executedActions,
+      });
+      await db.recordAuditLog('CYCLE_END', {
+        engine: 'DETERMINISTIC_NO_FILES',
+        groqInvoked: false,
+        scrapeError,
+        executedActions,
+      });
+      return {
+        status: scrapeError ? 'COMPLETED_WITH_SCRAPE_ERROR' : 'COMPLETED',
+        engine: 'DETERMINISTIC_NO_FILES',
+        groqInvoked: false,
+        error: scrapeError,
+        scrapeError,
+        executedActions,
+      };
+    }
+
+    const compactFiles = allCandidateFiles.map((f) => ({
+      filename: f.filename,
+      filepath: f.filepath,
+      source: f.source,
+      snippet: (f.textSnippet || '').slice(0, 80),
     }));
 
-  // 5. Keep Groq LLM strictly for file-to-assignment verification & auto-submission when candidate files exist
-  const hasCandidateFiles = allCandidateFiles.length > 0;
-  const hasGroqKey = Boolean(config.groq.apiKey && config.groq.apiKey !== 'gsk_your_groq_api_key_here');
-
-  if (!hasCandidateFiles || fileUploadDeadlines.length === 0) {
-    console.log(
-      `[Agent Brain] ${!hasCandidateFiles ? 'Zero candidate files in college_assignments/ or Google Drive' : 'No open FILE UPLOAD deadlines'}. Skipping Groq LLM (reserved for file verification & submission).`
-    );
-
-    const remainingPending = await db.getPendingDeadlines();
-    const milestoneAlerts = await checkAndNotifyDeadlineMilestones(remainingPending);
-    if (milestoneAlerts > 0) {
-      executedActions.push({ action: 'DEADLINE_MILESTONE_ALERTS', count: milestoneAlerts });
+    if (!hasGroqKey) {
+      const results = await runHeuristicDecisionEngine({
+        deadlines: pendingDeadlines,
+        localFiles,
+        candidateFiles: allCandidateFiles,
+        dryRun,
+        skipMissingFileWarnings: true,
+      });
+      const heuristicActions = [
+        ...executedActions,
+        ...results.filter(
+          (r) =>
+            r.action === 'AUTO_SUBMIT' ||
+            r.action === 'ONLINE_REMINDER_SENT'
+        ),
+      ];
+      logCycleSummary({
+        pendingCount: pendingDeadlines.length,
+        executedActions: heuristicActions,
+      });
+      await db.recordAuditLog('CYCLE_END', {
+        engine: 'HEURISTIC',
+        groqInvoked: false,
+        scrapeError,
+        executedActions: heuristicActions,
+      });
+      return {
+        status: scrapeError ? 'COMPLETED_WITH_SCRAPE_ERROR' : 'COMPLETED',
+        engine: 'HEURISTIC',
+        groqInvoked: false,
+        error: scrapeError,
+        scrapeError,
+        results,
+        executedActions: heuristicActions,
+      };
     }
 
-    logCycleSummary({
-      pendingCount: pendingDeadlines.length,
-      executedActions,
-    });
-    await db.recordAuditLog('CYCLE_END', { engine: 'DETERMINISTIC_NO_FILES', groqInvoked: false, executedActions });
-    return {
-      status: 'COMPLETED',
-      engine: 'DETERMINISTIC_NO_FILES',
-      groqInvoked: false,
-      executedActions,
-    };
-  }
+    // 6. Single-Turn Ultra-Compact Groq Brain (strictly for candidate file verification & auto-submission)
+    console.log(`[Agent Brain] Initializing Groq Brain with model: ${config.groq.model}`);
+    const groq = options.groqClient || module.exports.createGroqClient(config.groq.apiKey);
 
-  const compactFiles = allCandidateFiles.map((f) => ({
-    filename: f.filename,
-    filepath: f.filepath,
-    source: f.source,
-    snippet: (f.textSnippet || '').slice(0, 80),
-  }));
-
-  if (!hasGroqKey) {
-    const results = await runHeuristicDecisionEngine({
-      deadlines: pendingDeadlines,
-      localFiles,
-      candidateFiles: allCandidateFiles,
-      dryRun,
-      skipMissingFileWarnings: true,
-    });
-    const heuristicActions = [
-      ...executedActions,
-      ...results.filter(
-        (r) =>
-          r.action === 'AUTO_SUBMIT' ||
-          r.action === 'ONLINE_REMINDER_SENT'
-      ),
-    ];
-    logCycleSummary({
-      pendingCount: pendingDeadlines.length,
-      executedActions: heuristicActions,
-    });
-    await db.recordAuditLog('CYCLE_END', { engine: 'HEURISTIC', groqInvoked: false, executedActions: heuristicActions });
-    return {
-      status: 'COMPLETED',
-      engine: 'HEURISTIC',
-      groqInvoked: false,
-      results,
-      executedActions: heuristicActions,
-    };
-  }
-
-  // 6. Single-Turn Ultra-Compact Groq Brain (strictly for candidate file verification & auto-submission)
-  console.log(`[Agent Brain] Initializing Groq Brain with model: ${config.groq.model}`);
-  const groq = options.groqClient || module.exports.createGroqClient(config.groq.apiKey);
-
-  const compactSystemPrompt = `You are an Autonomous College ERP File Verification Agent.
+    const compactSystemPrompt = `You are an Autonomous College ERP File Verification Agent.
 RULES:
 1. Verify open 'FILE UPLOAD' assignments against candidate files for auto-submission ONLY.
 2. STRICT SUBJECT + NUMBER + TYPE RULE: A candidate file MUST contain the exact Subject Code (e.g. CS210, DS201, MA113, EC201, APT), matching assignment number (e.g. "5" for "Lab Report 5"), and compatible type. NEVER match generic filenames like "Assignment_1.pdf" or wrong-subject files like CS_209 to CS210!
@@ -668,150 +885,180 @@ RULES:
 4. Only when confidence >= ${config.agent.confidenceThreshold}% and hours_left <= ${config.agent.hoursBeforeDeadlineToSubmit} for a local file with a valid filepath, call 'submit_assignment_file'.
 5. NEVER handle missing-file warnings; missing-file alerts are already sent deterministically.`;
 
-  const messages = [
-    { role: 'system', content: compactSystemPrompt },
-    {
-      role: 'user',
-      content: `Open FILE UPLOAD Deadlines:\n${JSON.stringify(fileUploadDeadlines)}\n\nCandidate Files (Local + Google Drive):\n${JSON.stringify(compactFiles)}\n\nVerify strict matches and call submit_assignment_file only if confident and eligible.`,
-    },
-  ];
+    const messages = [
+      { role: 'system', content: compactSystemPrompt },
+      {
+        role: 'user',
+        content: `Open FILE UPLOAD Deadlines:\n${JSON.stringify(fileUploadDeadlines)}\n\nCandidate Files (Local + Google Drive):\n${JSON.stringify(compactFiles)}\n\nVerify strict matches and call submit_assignment_file only if confident and eligible.`,
+      },
+    ];
 
-  const verificationTools = AGENT_TOOLS.filter((t) => t.function.name === 'submit_assignment_file');
+    const verificationTools = AGENT_TOOLS.filter((t) => t.function.name === 'submit_assignment_file');
 
-  try {
-    console.log(`\n[Groq LLM] Verifying ${fileUploadDeadlines.length} FILE UPLOAD deadlines against ${compactFiles.length} candidate file(s)...`);
-    const response = await groq.chat.completions.create({
-      model: config.groq.model,
-      messages,
-      tools: verificationTools,
-      tool_choice: 'auto',
-      temperature: 0.1,
-    });
+    try {
+      console.log(`\n[Groq LLM] Verifying ${fileUploadDeadlines.length} FILE UPLOAD deadlines against ${compactFiles.length} candidate file(s)...`);
+      const response = await groq.chat.completions.create({
+        model: config.groq.model,
+        messages,
+        tools: verificationTools,
+        tool_choice: 'auto',
+        temperature: 0.1,
+      });
 
-    const assistantMessage = response.choices[0].message;
+      const assistantMessage = response.choices[0].message;
 
-    if (assistantMessage.tool_calls && assistantMessage.tool_calls.length > 0) {
-      for (const toolCall of assistantMessage.tool_calls) {
-        const funcName = toolCall.function.name;
-        let args = {};
-        try {
-          args = JSON.parse(toolCall.function.arguments);
-        } catch (_) { }
+      if (assistantMessage.tool_calls && assistantMessage.tool_calls.length > 0) {
+        for (const toolCall of assistantMessage.tool_calls) {
+          const funcName = toolCall.function.name;
+          let args = {};
+          try {
+            args = JSON.parse(toolCall.function.arguments);
+          } catch (_) { }
 
-        console.log(`[LLM Tool Call] ${funcName}(${JSON.stringify(args)})`);
+          console.log(`[LLM Tool Call] ${funcName}(${JSON.stringify(args)})`);
 
-        if (funcName === 'submit_assignment_file') {
-          if (!args.filepath) {
-            console.warn('[Brain Safety Guard] Ignored LLM submit call without local filepath.');
-            continue;
-          }
+          if (funcName === 'submit_assignment_file') {
+            if (!args.filepath) {
+              console.warn('[Brain Safety Guard] Ignored LLM submit call without local filepath.');
+              continue;
+            }
 
-          const asgt = await db.getDeadlineById(args.assignment_id);
-          if (!asgt || isAssignmentOpensInFuture(asgt)) continue;
+            const asgt = await db.getDeadlineById(args.assignment_id);
+            if (!asgt || isAssignmentOpensInFuture(asgt)) continue;
 
-          const baseName = path.basename(args.filepath);
-          const strictCheck = evaluateStrictFileMatchForAssignment(asgt, {
-            filename: baseName,
-            filepath: args.filepath,
-          });
-          if (!strictCheck.matched || hasNumberConflict(asgt.title, baseName)) {
-            console.warn(
-              `[Brain Safety Guard] Blocked LLM from matching "${baseName}" to "${asgt.title}" (${strictCheck.reason || 'Number/Subject mismatch!'})`
-            );
-            continue;
-          }
-
-          if (Number(args.confidence_score || 0) < config.agent.confidenceThreshold) {
-            console.log(
-              `[Brain Verification] Confidence ${args.confidence_score}% below threshold ${config.agent.confidenceThreshold}% for "${baseName}". Queuing approval instead of auto-submitting.`
-            );
-            await db.savePendingApproval({
-              filePath: args.filepath,
-              fileName: baseName,
-              assignmentId: args.assignment_id,
-              subject: asgt.subject,
-              title: asgt.title,
-              source: 'Agent Verification',
+            const baseName = path.basename(args.filepath);
+            const strictCheck = evaluateStrictFileMatchForAssignment(asgt, {
+              filename: baseName,
+              filepath: args.filepath,
             });
-            continue;
-          }
+            if (!strictCheck.matched || hasNumberConflict(asgt.title, baseName)) {
+              console.warn(
+                `[Brain Safety Guard] Blocked LLM from matching "${baseName}" to "${asgt.title}" (${strictCheck.reason || 'Number/Subject mismatch!'})`
+              );
+              continue;
+            }
 
-          const subResult = await erp.submitAssignment({
-            portalUrl: config.erp.portalUrl,
-            assignmentId: args.assignment_id,
-            filePath: args.filepath,
-            dryRun,
-            confidenceScore: args.confidence_score,
-            reasoning: args.reasoning,
-          });
+            if (Number(args.confidence_score || 0) < config.agent.confidenceThreshold) {
+              console.log(
+                `[Brain Verification] Confidence ${args.confidence_score}% below threshold ${config.agent.confidenceThreshold}% for "${baseName}". Queuing approval instead of auto-submitting.`
+              );
+              await db.savePendingApproval({
+                filePath: args.filepath,
+                fileName: baseName,
+                assignmentId: args.assignment_id,
+                subject: asgt.subject,
+                title: asgt.title,
+                source: 'Agent Verification',
+              });
+              continue;
+            }
 
-          if (subResult && subResult.success) {
-            await notifier.notifyAutoSubmitted(
-              asgt,
-              args.filepath,
-              subResult.screenshotPath,
-              args.confidence_score,
-              args.reasoning
-            );
-            executedActions.push({ action: 'SUBMISSION', assignmentId: args.assignment_id });
+            const subResult = await erp.submitAssignment({
+              portalUrl: config.erp.portalUrl,
+              assignmentId: args.assignment_id,
+              filePath: args.filepath,
+              dryRun,
+              confidenceScore: args.confidence_score,
+              reasoning: args.reasoning,
+            });
+
+            if (subResult && subResult.success) {
+              await notifier.notifyAutoSubmitted(
+                asgt,
+                args.filepath,
+                subResult.screenshotPath,
+                args.confidence_score,
+                args.reasoning
+              );
+              executedActions.push({ action: 'SUBMISSION', assignmentId: args.assignment_id });
+            }
           }
         }
       }
+
+      // Check remaining pending deadlines for distinct urgency milestones (24h, 6h, 1h, <=15m)
+      const remainingPending = await db.getPendingDeadlines();
+      const milestoneAlerts = await checkAndNotifyDeadlineMilestones(remainingPending);
+      if (milestoneAlerts > 0) {
+        executedActions.push({ action: 'DEADLINE_MILESTONE_ALERTS', count: milestoneAlerts });
+      }
+
+      logCycleSummary({
+        pendingCount: pendingDeadlines.length,
+        executedActions,
+        assistantSummary: assistantMessage.content || '',
+      });
+    } catch (err) {
+      console.error(`[Groq LLM Error] API request failed: ${err.message}`);
+      console.log('[Agent Brain] Falling back to strict subject-code heuristic engine...');
+      const results = await runHeuristicDecisionEngine({
+        deadlines: pendingDeadlines,
+        localFiles,
+        candidateFiles: allCandidateFiles,
+        dryRun,
+        skipMissingFileWarnings: true,
+      });
+      const fallbackActions = [
+        ...executedActions,
+        ...results.filter(
+          (r) =>
+            r.action === 'AUTO_SUBMIT' ||
+            r.action === 'ONLINE_REMINDER_SENT'
+        ),
+      ];
+      logCycleSummary({
+        pendingCount: pendingDeadlines.length,
+        executedActions: fallbackActions,
+      });
+      return {
+        status: 'COMPLETED_WITH_FALLBACK',
+        groqInvoked: true,
+        error: scrapeError,
+        scrapeError,
+        results,
+        executedActions: fallbackActions,
+      };
     }
 
-    // Check remaining pending deadlines for distinct urgency milestones (24h, 6h, 1h, <=15m)
-    const remainingPending = await db.getPendingDeadlines();
-    const milestoneAlerts = await checkAndNotifyDeadlineMilestones(remainingPending);
-    if (milestoneAlerts > 0) {
-      executedActions.push({ action: 'DEADLINE_MILESTONE_ALERTS', count: milestoneAlerts });
-    }
-
-    logCycleSummary({
-      pendingCount: pendingDeadlines.length,
-      executedActions,
-      assistantSummary: assistantMessage.content || '',
-    });
-  } catch (err) {
-    console.error(`[Groq LLM Error] API request failed: ${err.message}`);
-    console.log('[Agent Brain] Falling back to strict subject-code heuristic engine...');
-    const results = await runHeuristicDecisionEngine({
-      deadlines: pendingDeadlines,
-      localFiles,
-      candidateFiles: allCandidateFiles,
-      dryRun,
-      skipMissingFileWarnings: true,
-    });
-    const fallbackActions = [
-      ...executedActions,
-      ...results.filter(
-        (r) =>
-          r.action === 'AUTO_SUBMIT' ||
-          r.action === 'ONLINE_REMINDER_SENT'
-      ),
-    ];
-    logCycleSummary({
-      pendingCount: pendingDeadlines.length,
-      executedActions: fallbackActions,
-    });
+    await db.recordAuditLog('CYCLE_END', { scrapeError, executedActions });
     return {
-      status: 'COMPLETED_WITH_FALLBACK',
+      status: scrapeError ? 'COMPLETED_WITH_SCRAPE_ERROR' : 'COMPLETED',
       groqInvoked: true,
-      results,
-      executedActions: fallbackActions,
+      error: scrapeError,
+      scrapeError,
+      executedActions,
     };
-  }
+  };
 
-  await db.recordAuditLog('CYCLE_END', { executedActions });
-  return { status: 'COMPLETED', groqInvoked: true, executedActions };
-  } finally {
-    isCycleRunning = false;
-  }
-  })();
+  const workPromise = executeCycleBody();
+  // Prevent late unhandled rejections if outer bounded cycle timeout rejects first
+  workPromise.catch(() => {});
+
+  const boundedPromise = withTimeout(
+    workPromise,
+    effectiveTimeoutMs,
+    `Agent cycle timed out after ${formatDurationLabel(effectiveTimeoutMs)}`
+  );
+
+  activeScanPromise = boundedPromise;
 
   try {
-    return await activeCyclePromise;
+    return await boundedPromise;
+  } catch (err) {
+    fatalError = err;
+    console.error(`[Agent Brain] Cycle aborted/failed: ${err.message}`);
+    throw err;
   } finally {
-    activeCyclePromise = null;
+    lastCycleFinishedAt = new Date().toISOString();
+    lastCycleError = fatalError ? fatalError.message : (scrapeError || null);
+    releaseCycleLocks();
+    try {
+      await db.setCycleDiagnostics({
+        lastCycleStartedAt,
+        lastCycleFinishedAt,
+        lastCycleError: lastCycleError || '',
+      });
+    } catch (_) {}
   }
 }
 
@@ -822,6 +1069,7 @@ module.exports = {
   checkAndNotifyDeadlineMilestones,
   checkDeadlineMilestonesFromDb,
   ensureDeadlinesSyncedOnColdStart,
+  waitForActiveScan,
   setStartupScanState,
   getSyncState,
   resetSyncStateForTesting,

@@ -11,6 +11,23 @@ const fs = require('fs');
 const { config } = require('../config/env');
 const db = require('../db/database');
 
+const DEFAULT_SCRAPE_TIMEOUT_MS = 120000;
+let browserLockTail = Promise.resolve();
+
+function formatRssMb() {
+  return (process.memoryUsage().rss / (1024 * 1024)).toFixed(1);
+}
+
+/**
+ * Serializes real Playwright browser launches so only one Chromium instance runs at a time
+ * on memory-constrained Render containers.
+ */
+function withSingleBrowser(fn) {
+  const run = browserLockTail.then(() => fn(), () => fn());
+  browserLockTail = run.catch(() => {});
+  return run;
+}
+
 /**
  * Returns the exact configured portal URL without altering subdomain cookies
  */
@@ -62,6 +79,8 @@ async function launchBrowser(customHeadless = null) {
       '--no-sandbox',
       '--disable-setuid-sandbox',
       '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--disable-software-rasterizer',
     ],
   };
 
@@ -298,25 +317,28 @@ async function loginInteractive({ portalUrl = null } = {}) {
   console.log(`[Browser] Session directory: ${config.paths.browserSession}`);
   console.log(`[Browser] Navigating to: ${url}`);
 
-  const context = await launchBrowser(false);
-  const page = context.pages()[0] || (await context.newPage());
+  return withSingleBrowser(async () => {
+    const context = await launchBrowser(false);
+    const page = context.pages()[0] || (await context.newPage());
 
-  try {
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await ensureSidusLoadedAndAuthenticated(page, url);
-
-    console.log('[Browser] Interactive session verified and saved successfully!');
     try {
-      const stateFile = path.join(config.paths.browserSession, 'sidus_storage_state.json');
-      await context.storageState({ path: stateFile });
-      const b64 = Buffer.from(fs.readFileSync(stateFile, 'utf8')).toString('base64');
-      console.log('\n[Session Export] Generated SIDUS_AUTH_B64 (copy this to Render if needed):');
-      console.log(b64);
-    } catch (_) {}
-    await db.recordAuditLog('INTERACTIVE_LOGIN', { portalUrl: url, status: 'SUCCESS' });
-  } finally {
-    await context.close();
-  }
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await ensureSidusLoadedAndAuthenticated(page, url);
+
+      console.log('[Browser] Interactive session verified and saved successfully!');
+      try {
+        const stateFile = path.join(config.paths.browserSession, 'sidus_storage_state.json');
+        await context.storageState({ path: stateFile });
+        const b64 = Buffer.from(fs.readFileSync(stateFile, 'utf8')).toString('base64');
+        console.log('\n[Session Export] Generated SIDUS_AUTH_B64 (copy this to Render if needed):');
+        console.log(b64);
+      } catch (_) {}
+      await db.recordAuditLog('INTERACTIVE_LOGIN', { portalUrl: url, status: 'SUCCESS' });
+    } finally {
+      if (page && typeof page.close === 'function') await page.close().catch(() => {});
+      await context.close().catch(() => {});
+    }
+  });
 }
 
 /**
@@ -324,19 +346,22 @@ async function loginInteractive({ portalUrl = null } = {}) {
  */
 async function checkSession({ portalUrl = null } = {}) {
   const url = getPortalUrl(portalUrl);
-  const context = await launchBrowser(true);
-  const page = context.pages()[0] || (await context.newPage());
+  return withSingleBrowser(async () => {
+    const context = await launchBrowser(true);
+    const page = context.pages()[0] || (await context.newPage());
 
-  try {
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20000 });
-    await page.waitForTimeout(4000);
-    const viewCount = await page.getByText(/View assessments/i).count().catch(() => 0);
-    return viewCount > 0;
-  } catch (error) {
-    return false;
-  } finally {
-    await context.close();
-  }
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20000 });
+      await page.waitForTimeout(4000);
+      const viewCount = await page.getByText(/View assessments/i).count().catch(() => 0);
+      return viewCount > 0;
+    } catch (error) {
+      return false;
+    } finally {
+      if (page && typeof page.close === 'function') await page.close().catch(() => {});
+      await context.close().catch(() => {});
+    }
+  });
 }
 
 const MONTHS_MAP = {
@@ -931,220 +956,253 @@ async function navigateBackToSubjectCards(page, url) {
  * Scrapes all Ongoing deadlines across all subjects and tabs (Theory, Lab, Project) on sidus.net
  * Also marks stale DB deadlines that are no longer Ongoing on the portal as CLOSED_ON_PORTAL.
  */
-async function scrapeAssignments(customPageOrOptions = null, customUrl = null) {
-  let page = null;
-  let context = null;
+async function scrapeAssignments(customPageOrOptions = null, customUrlOrOptions = null) {
+  const isCustomPage = Boolean(customPageOrOptions && typeof customPageOrOptions.goto === 'function');
+  const optionsObj =
+    typeof customUrlOrOptions === 'object' && customUrlOrOptions !== null
+      ? customUrlOrOptions
+      : !isCustomPage && customPageOrOptions && typeof customPageOrOptions === 'object'
+      ? customPageOrOptions
+      : {};
+  const resolvedCustomUrl =
+    (typeof customUrlOrOptions === 'string' ? customUrlOrOptions : optionsObj.portalUrl || optionsObj.url) || null;
+  const scrapeTimeoutMs = Number(optionsObj.timeoutMs) > 0 ? Number(optionsObj.timeoutMs) : DEFAULT_SCRAPE_TIMEOUT_MS;
 
-  if (customPageOrOptions && typeof customPageOrOptions.goto === 'function') {
-    page = customPageOrOptions;
-  } else {
-    if (customPageOrOptions && typeof customPageOrOptions === 'object' && !customUrl) {
-      customUrl = customPageOrOptions.portalUrl || customPageOrOptions.url;
+  const runScrape = async () => {
+    let page = null;
+    let context = null;
+
+    if (isCustomPage) {
+      page = customPageOrOptions;
+    } else {
+      context = await launchBrowser(config.agent.headless);
+      page = context.pages()[0] || (await context.newPage());
     }
-    context = await launchBrowser(config.agent.headless);
-    page = context.pages()[0] || (await context.newPage());
-  }
 
-  const url = getPortalUrl(customUrl);
-  const scrapedDeadlines = [];
-  const interceptedApiMap = new Map();
-  const pendingApiReads = new Set();
+    const url = getPortalUrl(resolvedCustomUrl);
+    const scrapedDeadlines = [];
+    const interceptedApiMap = new Map();
+    const pendingApiReads = new Set();
 
-  const responseHandler = (response) => {
-    const readPromise = (async () => {
-      try {
-        const reqUrl = typeof response?.url === 'function' ? response.url() : '';
-        const headers = typeof response?.headers === 'function' ? response.headers() : {};
-        const contentType = String(headers['content-type'] || headers['Content-Type'] || '').toLowerCase();
-        const status = typeof response?.status === 'function' ? response.status() : 200;
-        if (status < 200 || status >= 400) return;
+    const responseHandler = (response) => {
+      const readPromise = (async () => {
+        try {
+          const reqUrl = typeof response?.url === 'function' ? response.url() : '';
+          const headers = typeof response?.headers === 'function' ? response.headers() : {};
+          const contentType = String(headers['content-type'] || headers['Content-Type'] || '').toLowerCase();
+          const status = typeof response?.status === 'function' ? response.status() : 200;
+          if (status < 200 || status >= 400) return;
 
-        const looksLikeJson =
-          contentType.includes('application/json') ||
-          contentType.includes('json') ||
-          /\/api\/|assessment|assignment|quiz|journal|course|subject/i.test(reqUrl);
-        if (!looksLikeJson || typeof response?.json !== 'function') return;
+          const looksLikeJson =
+            contentType.includes('application/json') ||
+            contentType.includes('json') ||
+            /\/api\/|assessment|assignment|quiz|journal|course|subject/i.test(reqUrl);
+          if (!looksLikeJson || typeof response?.json !== 'function') return;
 
-        const payload = await response.json().catch(() => null);
-        if (payload) {
-          const captured = extractAssessmentDatesFromApiPayload(payload, interceptedApiMap);
-          if (captured > 0) {
-            console.log(`[Browser Scraper] Intercepted ${captured} assessment date record(s) from API JSON (${reqUrl}).`);
+          const payload = await response.json().catch(() => null);
+          if (payload) {
+            const captured = extractAssessmentDatesFromApiPayload(payload, interceptedApiMap);
+            if (captured > 0) {
+              console.log(`[Browser Scraper] Intercepted ${captured} assessment date record(s) from API JSON (${reqUrl}).`);
+            }
+          }
+        } catch (_) {
+          // Ignore non-JSON, opaque, or aborted network responses
+        }
+      })();
+
+      pendingApiReads.add(readPromise);
+      readPromise.finally(() => pendingApiReads.delete(readPromise));
+    };
+
+    if (page && typeof page.on === 'function') {
+      page.on('response', responseHandler);
+    }
+
+    let timeoutHandle = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timeoutHandle = setTimeout(() => {
+        reject(new Error(`Sidus portal scrape timed out after ${Math.round(scrapeTimeoutMs / 1000)}s`));
+      }, scrapeTimeoutMs);
+    });
+
+    const executeCore = async () => {
+      console.log(`[Browser Scraper] Memory RSS (start): ${formatRssMb()} MB`);
+      console.log(`[Browser Scraper] Navigating to ERP portal at ${url}...`);
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+
+      console.log('[Browser Scraper] Waiting for Sidus subject cards to load...');
+      await ensureSidusLoadedAndAuthenticated(page, url);
+
+      const screenshotsDir = config.paths.screenshots;
+      if (!fs.existsSync(screenshotsDir)) {
+        fs.mkdirSync(screenshotsDir, { recursive: true });
+      }
+      await page.screenshot({ path: path.join(screenshotsDir, 'debug_scrape.png'), fullPage: true });
+
+      // If an inner assessment table is open on page load, navigate back to cards
+      if ((await page.locator('table tbody tr').count()) > 0) {
+        console.log('[Browser Scraper] Inner table view detected on load. Navigating to subject cards list...');
+        await navigateBackToSubjectCards(page, url);
+      }
+
+      // Scroll to reveal all subject cards (handling any lazy loading / infinite scroll)
+      for (let s = 0; s < 4; s++) {
+        await page.evaluate(() => window.scrollBy(0, 500));
+        await page.waitForTimeout(300);
+      }
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.waitForTimeout(500);
+
+      const viewButtons = page.getByText(/View assessments/i);
+      const totalSubjects = await viewButtons.count();
+      console.log(`[Browser Scraper] Found ${totalSubjects} subject card(s) on Sidus.`);
+
+      for (let i = 0; i < totalSubjects; i++) {
+        let subjectHeader = `Subject_${i + 1}`;
+        let subjectOngoingCount = 0;
+
+        try {
+          let currentViewButtons = page.getByText(/View assessments/i);
+          let currentCount = await currentViewButtons.count();
+
+          // If cards aren't ready or count is insufficient, reload cards
+          if (currentCount <= i) {
+            console.log(`[Browser Scraper] Subject cards re-rendering (current: ${currentCount} <= target index: ${i}). Waiting for cards...`);
+            currentCount = await navigateBackToSubjectCards(page, url);
+            currentViewButtons = page.getByText(/View assessments/i);
+          }
+
+          if (currentCount <= i) {
+            console.warn(`[Browser Scraper] Card index ${i} exceeds available cards (${currentCount}). Ending loop.`);
+            break;
+          }
+
+          const buttonEl = currentViewButtons.nth(i);
+          await buttonEl.scrollIntoViewIfNeeded().catch(() => {});
+          await page.waitForTimeout(200);
+
+          const cardText = await getSubjectCardText(buttonEl);
+          const cardLines = cardText.split('\n').map((s) => s.trim()).filter(Boolean);
+          subjectHeader = cardLines[0] && !/View assessments/i.test(cardLines[0]) ? cardLines[0] : `Subject_${i + 1}`;
+
+          const ongoingIdx = cardLines.findIndex((l) => /^Ongoing$/i.test(l));
+          const ongoingCount = ongoingIdx > 0 ? parseInt(cardLines[ongoingIdx - 1], 10) : 1;
+
+          if (ongoingCount === 0) {
+            console.log(`[Browser Scraper] Skipping ${subjectHeader} (0 Ongoing assessments).`);
+            console.log(`[Browser Scraper] >>> Subject: "${subjectHeader}" -> Found 0 ongoing assignment(s).`);
+            continue;
+          }
+
+          console.log(`[Browser Scraper] Inspecting ${subjectHeader} (${ongoingCount} Ongoing)...`);
+          await buttonEl.click();
+
+          await page.waitForSelector('table tbody tr', { timeout: 12000 }).catch(() => {});
+          await page.waitForTimeout(1000);
+
+          const tabNames = ['Theory', 'Lab', 'Project'];
+          for (const tabName of tabNames) {
+            const tabButton = page
+              .locator('button, div[role="tab"]')
+              .filter({ hasText: new RegExp(`^${tabName}`, 'i') })
+              .first();
+
+            if ((await tabButton.count()) > 0) {
+              const tabText = (await tabButton.innerText().catch(() => '')).trim();
+              if (new RegExp(`^${tabName}\\s*\\n?\\s*0$`, 'i').test(tabText)) {
+                continue;
+              }
+              await tabButton.click().catch(() => {});
+              await page.waitForTimeout(800);
+            }
+
+            // Scroll table container to bottom to trigger any virtualized/infinite-scroll table rows
+            await page.evaluate(() => {
+              const tableParent = document.querySelector('table')?.parentElement;
+              if (tableParent && tableParent.scrollTo) {
+                tableParent.scrollTo(0, 10000);
+              }
+              window.scrollTo(0, document.body.scrollHeight);
+            });
+            await page.waitForTimeout(600);
+
+            if (pendingApiReads.size > 0) {
+              await Promise.allSettled([...pendingApiReads]);
+            }
+            const items = await extractTableRowsOnCurrentTab(page, tabName, url, i, interceptedApiMap);
+            for (const item of items) {
+              const upsertRes = await db.upsertDeadline(item);
+              item.isNew = upsertRes.isNew;
+              item.dueDateChanged = upsertRes.dueDateChanged;
+              item.oldDueDate = upsertRes.oldDueDate;
+              item.newDueDate = upsertRes.newDueDate;
+
+              if (!scrapedDeadlines.some((d) => d.assignmentId === item.assignmentId)) {
+                scrapedDeadlines.push(item);
+                subjectOngoingCount++;
+                console.log(`   -> Found Ongoing: [${item.subject}] ${item.title} (Due: ${item.dueDateOnly || item.dueDate.split('T')[0]})`);
+              }
+            }
+          }
+
+          // Requirement 3: Add a log line printing each subject name and how many ongoing assignments were found for it
+          console.log(`[Browser Scraper] >>> Subject: "${subjectHeader}" -> Found ${subjectOngoingCount} ongoing assignment(s).`);
+
+          // Reliably navigate back to subject cards
+          await navigateBackToSubjectCards(page, url);
+        } catch (subErr) {
+          console.warn(`[Browser Scraper] Warning on subject #${i + 1} (${subjectHeader}):`, subErr.message);
+          console.log(`[Browser Scraper] >>> Subject: "${subjectHeader}" -> Found ${subjectOngoingCount} ongoing assignment(s) (with warnings).`);
+          await navigateBackToSubjectCards(page, url);
+        }
+      }
+
+      // Reconcile stale PENDING records that were already submitted/closed on Sidus
+      if (totalSubjects > 0) {
+        const activeIds = new Set(scrapedDeadlines.map((d) => d.assignmentId));
+        const existingPending = await db.getPendingDeadlines();
+        for (const oldRecord of existingPending) {
+          const oldId = oldRecord.assignment_id || oldRecord.assignmentId;
+          if (oldId && !activeIds.has(oldId)) {
+            await db.markDeadlineSubmitted(oldId, 'CLOSED_OR_SUBMITTED_ON_PORTAL');
+            console.log(`[Browser Scraper] Synced status: "${oldRecord.title}" is no longer Ongoing on Sidus (marked closed).`);
           }
         }
-      } catch (_) {
-        // Ignore non-JSON, opaque, or aborted network responses
       }
-    })();
 
-    pendingApiReads.add(readPromise);
-    readPromise.finally(() => pendingApiReads.delete(readPromise));
+      console.log(`[Browser Scraper] Successfully scraped ${scrapedDeadlines.length} Ongoing assignment(s) from portal.`);
+      await db.recordAuditLog('SCRAPE_DEADLINES', { count: scrapedDeadlines.length });
+      return scrapedDeadlines;
+    };
+
+    const corePromise = executeCore();
+    // Prevent late unhandled rejection if timeoutPromise wins and closing context aborts executeCore
+    corePromise.catch(() => {});
+
+    try {
+      return await Promise.race([corePromise, timeoutPromise]);
+    } catch (error) {
+      console.error(`[Browser Scraper] Failed to scrape deadlines:`, error.message);
+      throw error;
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (page && typeof page.off === 'function') {
+        page.off('response', responseHandler);
+      } else if (page && typeof page.removeListener === 'function') {
+        page.removeListener('response', responseHandler);
+      }
+      if (context) {
+        if (page && typeof page.close === 'function') {
+          await page.close().catch(() => {});
+        }
+        await context.close().catch(() => {});
+      }
+      console.log(`[Browser Scraper] Memory RSS (end): ${formatRssMb()} MB`);
+    }
   };
 
-  if (page && typeof page.on === 'function') {
-    page.on('response', responseHandler);
-  }
-
-  try {
-    console.log(`[Browser Scraper] Navigating to ERP portal at ${url}...`);
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-
-    console.log('[Browser Scraper] Waiting for Sidus subject cards to load...');
-    await ensureSidusLoadedAndAuthenticated(page, url);
-
-    const screenshotsDir = config.paths.screenshots;
-    if (!fs.existsSync(screenshotsDir)) {
-      fs.mkdirSync(screenshotsDir, { recursive: true });
-    }
-    await page.screenshot({ path: path.join(screenshotsDir, 'debug_scrape.png'), fullPage: true });
-
-    // If an inner assessment table is open on page load, navigate back to cards
-    if ((await page.locator('table tbody tr').count()) > 0) {
-      console.log('[Browser Scraper] Inner table view detected on load. Navigating to subject cards list...');
-      await navigateBackToSubjectCards(page, url);
-    }
-
-    // Scroll to reveal all subject cards (handling any lazy loading / infinite scroll)
-    for (let s = 0; s < 4; s++) {
-      await page.evaluate(() => window.scrollBy(0, 500));
-      await page.waitForTimeout(300);
-    }
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await page.waitForTimeout(500);
-
-    const viewButtons = page.getByText(/View assessments/i);
-    const totalSubjects = await viewButtons.count();
-    console.log(`[Browser Scraper] Found ${totalSubjects} subject card(s) on Sidus.`);
-
-    for (let i = 0; i < totalSubjects; i++) {
-      let subjectHeader = `Subject_${i + 1}`;
-      let subjectOngoingCount = 0;
-
-      try {
-        let currentViewButtons = page.getByText(/View assessments/i);
-        let currentCount = await currentViewButtons.count();
-
-        // If cards aren't ready or count is insufficient, reload cards
-        if (currentCount <= i) {
-          console.log(`[Browser Scraper] Subject cards re-rendering (current: ${currentCount} <= target index: ${i}). Waiting for cards...`);
-          currentCount = await navigateBackToSubjectCards(page, url);
-          currentViewButtons = page.getByText(/View assessments/i);
-        }
-
-        if (currentCount <= i) {
-          console.warn(`[Browser Scraper] Card index ${i} exceeds available cards (${currentCount}). Ending loop.`);
-          break;
-        }
-
-        const buttonEl = currentViewButtons.nth(i);
-        await buttonEl.scrollIntoViewIfNeeded().catch(() => {});
-        await page.waitForTimeout(200);
-
-        const cardText = await getSubjectCardText(buttonEl);
-        const cardLines = cardText.split('\n').map((s) => s.trim()).filter(Boolean);
-        subjectHeader = cardLines[0] && !/View assessments/i.test(cardLines[0]) ? cardLines[0] : `Subject_${i + 1}`;
-
-        const ongoingIdx = cardLines.findIndex((l) => /^Ongoing$/i.test(l));
-        const ongoingCount = ongoingIdx > 0 ? parseInt(cardLines[ongoingIdx - 1], 10) : 1;
-
-        if (ongoingCount === 0) {
-          console.log(`[Browser Scraper] Skipping ${subjectHeader} (0 Ongoing assessments).`);
-          console.log(`[Browser Scraper] >>> Subject: "${subjectHeader}" -> Found 0 ongoing assignment(s).`);
-          continue;
-        }
-
-        console.log(`[Browser Scraper] Inspecting ${subjectHeader} (${ongoingCount} Ongoing)...`);
-        await buttonEl.click();
-
-        await page.waitForSelector('table tbody tr', { timeout: 12000 }).catch(() => {});
-        await page.waitForTimeout(1000);
-
-        const tabNames = ['Theory', 'Lab', 'Project'];
-        for (const tabName of tabNames) {
-          const tabButton = page
-            .locator('button, div[role="tab"]')
-            .filter({ hasText: new RegExp(`^${tabName}`, 'i') })
-            .first();
-
-          if ((await tabButton.count()) > 0) {
-            const tabText = (await tabButton.innerText().catch(() => '')).trim();
-            if (new RegExp(`^${tabName}\\s*\\n?\\s*0$`, 'i').test(tabText)) {
-              continue;
-            }
-            await tabButton.click().catch(() => {});
-            await page.waitForTimeout(800);
-          }
-
-          // Scroll table container to bottom to trigger any virtualized/infinite-scroll table rows
-          await page.evaluate(() => {
-            const tableParent = document.querySelector('table')?.parentElement;
-            if (tableParent && tableParent.scrollTo) {
-              tableParent.scrollTo(0, 10000);
-            }
-            window.scrollTo(0, document.body.scrollHeight);
-          });
-          await page.waitForTimeout(600);
-
-          if (pendingApiReads.size > 0) {
-            await Promise.allSettled([...pendingApiReads]);
-          }
-          const items = await extractTableRowsOnCurrentTab(page, tabName, url, i, interceptedApiMap);
-          for (const item of items) {
-            const upsertRes = await db.upsertDeadline(item);
-            item.isNew = upsertRes.isNew;
-            item.dueDateChanged = upsertRes.dueDateChanged;
-            item.oldDueDate = upsertRes.oldDueDate;
-            item.newDueDate = upsertRes.newDueDate;
-
-            if (!scrapedDeadlines.some((d) => d.assignmentId === item.assignmentId)) {
-              scrapedDeadlines.push(item);
-              subjectOngoingCount++;
-              console.log(`   -> Found Ongoing: [${item.subject}] ${item.title} (Due: ${item.dueDateOnly || item.dueDate.split('T')[0]})`);
-            }
-          }
-        }
-
-        // Requirement 3: Add a log line printing each subject name and how many ongoing assignments were found for it
-        console.log(`[Browser Scraper] >>> Subject: "${subjectHeader}" -> Found ${subjectOngoingCount} ongoing assignment(s).`);
-
-        // Reliably navigate back to subject cards
-        await navigateBackToSubjectCards(page, url);
-      } catch (subErr) {
-        console.warn(`[Browser Scraper] Warning on subject #${i + 1} (${subjectHeader}):`, subErr.message);
-        console.log(`[Browser Scraper] >>> Subject: "${subjectHeader}" -> Found ${subjectOngoingCount} ongoing assignment(s) (with warnings).`);
-        await navigateBackToSubjectCards(page, url);
-      }
-    }
-
-    // Reconcile stale PENDING records that were already submitted/closed on Sidus
-    if (totalSubjects > 0) {
-      const activeIds = new Set(scrapedDeadlines.map((d) => d.assignmentId));
-      const existingPending = await db.getPendingDeadlines();
-      for (const oldRecord of existingPending) {
-        const oldId = oldRecord.assignment_id || oldRecord.assignmentId;
-        if (oldId && !activeIds.has(oldId)) {
-          await db.markDeadlineSubmitted(oldId, 'CLOSED_OR_SUBMITTED_ON_PORTAL');
-          console.log(`[Browser Scraper] Synced status: "${oldRecord.title}" is no longer Ongoing on Sidus (marked closed).`);
-        }
-      }
-    }
-
-    console.log(`[Browser Scraper] Successfully scraped ${scrapedDeadlines.length} Ongoing assignment(s) from portal.`);
-    await db.recordAuditLog('SCRAPE_DEADLINES', { count: scrapedDeadlines.length });
-    return scrapedDeadlines;
-  } catch (error) {
-    console.error(`[Browser Scraper] Failed to scrape deadlines:`, error.message);
-    throw error;
-  } finally {
-    if (page && typeof page.off === 'function') {
-      page.off('response', responseHandler);
-    } else if (page && typeof page.removeListener === 'function') {
-      page.removeListener('response', responseHandler);
-    }
-    if (context) {
-      await context.close();
-    }
-  }
+  return isCustomPage ? runScrape() : withSingleBrowser(runScrape);
 }
 
 /**
@@ -1209,11 +1267,12 @@ async function submitAssignment({
     fs.mkdirSync(screenshotsDir, { recursive: true });
   }
 
-  const context = await launchBrowser();
-  const page = context.pages()[0] || (await context.newPage());
+  return withSingleBrowser(async () => {
+    const context = await launchBrowser();
+    const page = context.pages()[0] || (await context.newPage());
 
-  try {
-    await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    try {
+      await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await ensureSidusLoadedAndAuthenticated(page, baseUrl);
 
     let subjectName = '';
@@ -1406,8 +1465,10 @@ async function submitAssignment({
     console.error(`[Browser Uploader] Submission failed:`, error.message);
     throw error;
   } finally {
-    await context.close();
+    if (page && typeof page.close === 'function') await page.close().catch(() => {});
+    await context.close().catch(() => {});
   }
+  });
 }
 
 module.exports = {

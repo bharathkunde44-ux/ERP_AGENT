@@ -19,10 +19,13 @@ const db = require('../db/database');
 const scanner = require('../scanner/folderScanner');
 const { matchAssignmentForFile } = require('../agent/assignmentMatcher');
 
-const { buildDeadlinesStatusReport } = require('../notifications/notifier');
+const { buildDeadlinesStatusReport, buildSyncErrorStatusReport } = require('../notifications/notifier');
 
 let botInstance = null;
 let isInitialized = false;
+let pollingRetryTimer = null;
+let pollingRetryAttempt = 0;
+let isStopping = false;
 
 /**
  * Checks whether an incoming message or callback query originates from the authorized owner
@@ -394,16 +397,18 @@ Display this command menu.`;
   // Command: STATUS
   if (lower === '/status' || lower === 'status' || lower === 'deadlines') {
     const orchestrator = require('../agent/orchestrator');
-    await orchestrator.ensureDeadlinesSyncedOnColdStart({
+    const tipText = 'Send /draft <subject> to generate starter drafts.';
+    const syncRes = await orchestrator.ensureDeadlinesSyncedOnColdStart({
       onSyncStart: async () => {
         await sendTelegramMessage('⏳ Syncing latest deadlines from Sidus...');
       },
     });
 
     const pending = await db.getPendingDeadlines();
-    const report = buildDeadlinesStatusReport(pending, {
-      tipText: 'Send /draft <subject> to generate starter drafts.',
-    });
+    const report = syncRes && syncRes.error
+      ? buildSyncErrorStatusReport(syncRes.error, pending, { tipText })
+      : buildDeadlinesStatusReport(pending, { tipText });
+
     await sendTelegramMessage(report);
     return;
   }
@@ -438,6 +443,26 @@ Display this command menu.`;
 
   // Command: SCAN / RUN
   if (lower === '/scan' || lower === 'scan' || lower === 'run') {
+    const orchestrator = require('../agent/orchestrator');
+    const syncState = orchestrator.getSyncState();
+    if (syncState.isCycleRunning || syncState.isStartupScanRunning) {
+      await sendTelegramMessage(
+        '⏳ *Sidus scan already in progress...* Waiting for the active cycle to finish and will report its outcome here.'
+      );
+      const waitRes = await orchestrator.waitForActiveScan();
+      const pendingAfter = await db.getPendingDeadlines();
+      if (waitRes.error) {
+        await sendTelegramMessage(
+          `⚠️ *Sidus scan timed out/failed:* ${waitRes.error}\n\n• Cached Active Deadlines: *${pendingAfter.length}*`
+        );
+        return;
+      }
+      await sendTelegramMessage(
+        `✅ *Sidus Cycle Complete!*\n\n• Active Deadlines: *${pendingAfter.length}*\n• Executed Actions: *${waitRes.executedActions?.length || 0}*\n• Watched Folder: \`${path.basename(config.paths.collegeAssignments)}\`\n• Status: *${waitRes.status || 'COMPLETED'}*`
+      );
+      return;
+    }
+
     await sendTelegramMessage(
       '🔄 *Starting live Sidus scrape & folder scan...*\nChecking portal deadlines, Google Drive shared folder, and local files.'
     );
@@ -449,18 +474,44 @@ Display this command menu.`;
       console.warn('[Telegram Scan] Google Drive sync notice:', driveErr.message);
     }
 
-    const orchestrator = require('../agent/orchestrator');
-    const cycleResult = await orchestrator.runAgentCycle({ dryRun: false });
+    try {
+      const cycleResult = await orchestrator.runAgentCycle({ dryRun: false });
 
-    if (cycleResult.status === 'ALREADY_RUNNING') {
-      await sendTelegramMessage('⏳ *Notice:* An automated cycle is already in progress. Please wait a moment.');
-      return;
+      if (cycleResult.status === 'ALREADY_RUNNING') {
+        await sendTelegramMessage(
+          '⏳ *Sidus scan already in progress...* Waiting for the active cycle to finish and will report its outcome here.'
+        );
+        const waitRes = await orchestrator.waitForActiveScan();
+        const pendingAfter = await db.getPendingDeadlines();
+        if (waitRes.error) {
+          await sendTelegramMessage(
+            `⚠️ *Sidus scan timed out/failed:* ${waitRes.error}\n\n• Cached Active Deadlines: *${pendingAfter.length}*`
+          );
+          return;
+        }
+        await sendTelegramMessage(
+          `✅ *Sidus Cycle Complete!*\n\n• Active Deadlines: *${pendingAfter.length}*\n• Executed Actions: *${waitRes.executedActions?.length || 0}*\n• Watched Folder: \`${path.basename(config.paths.collegeAssignments)}\`\n• Status: *${waitRes.status || 'COMPLETED'}*`
+        );
+        return;
+      }
+
+      const pendingAfter = await db.getPendingDeadlines();
+      if (cycleResult.error || cycleResult.scrapeError || cycleResult.status === 'FAILED') {
+        await sendTelegramMessage(
+          `⚠️ *Sidus scan timed out/failed:* ${cycleResult.error || cycleResult.scrapeError}\n\n• Cached Active Deadlines: *${pendingAfter.length}*`
+        );
+        return;
+      }
+
+      const actionCount = cycleResult.executedActions?.length || 0;
+      const summaryMsg = `✅ *Sidus Cycle Complete!*\n\n• Active Deadlines: *${pendingAfter.length}*\n• Executed Actions: *${actionCount}*\n• Watched Folder: \`${path.basename(config.paths.collegeAssignments)}\`\n• Status: *${cycleResult.status}*`;
+      await sendTelegramMessage(summaryMsg);
+    } catch (scanErr) {
+      const pendingAfter = await db.getPendingDeadlines();
+      await sendTelegramMessage(
+        `⚠️ *Sidus scan timed out/failed:* ${scanErr.message}\n\n• Cached Active Deadlines: *${pendingAfter.length}*`
+      );
     }
-
-    const actionCount = cycleResult.executedActions?.length || 0;
-    const summaryMsg = `✅ *Sidus Cycle Complete!*\n\n• Executed Actions: *${actionCount}*\n• Watched Folder: \`${path.basename(config.paths.collegeAssignments)}\`\n• Status: *${cycleResult.status}*`;
-
-    await sendTelegramMessage(summaryMsg);
     return;
   }
 
@@ -511,11 +562,40 @@ Display this command menu.`;
   );
 }
 
+function schedulePollingRetry(reasonLabel = 'polling error') {
+  if (isStopping || pollingRetryTimer || !botInstance) return;
+  const renderUrl = (process.env.RENDER_EXTERNAL_URL || config.telegram?.renderUrl || '').trim();
+  if (renderUrl) return;
+
+  pollingRetryAttempt++;
+  const backoffMs = Math.min(60000, 5000 * Math.pow(2, pollingRetryAttempt - 1));
+  console.warn(
+    `[Telegram Polling Recovery] Scheduling polling restart in ${Math.round(backoffMs / 1000)}s (attempt #${pollingRetryAttempt}, reason: ${reasonLabel})...`
+  );
+
+  pollingRetryTimer = setTimeout(async () => {
+    pollingRetryTimer = null;
+    if (isStopping || !botInstance) return;
+    try {
+      try {
+        if (botInstance.isPolling()) await botInstance.stopPolling();
+      } catch (_) {}
+      await botInstance.startPolling();
+      pollingRetryAttempt = 0;
+      console.log('[Telegram Polling Recovery] Polling resumed cleanly.');
+    } catch (restartErr) {
+      console.error('[Telegram Polling Recovery] Restart failed:', restartErr.message);
+      schedulePollingRetry(restartErr.message);
+    }
+  }, backoffMs);
+}
+
 /**
  * Initializes the Telegram Bot service.
  * Supports Zero-Conflict Webhook on Render and Polling locally.
  */
 async function initTelegramBot() {
+  isStopping = false;
   const token = (process.env.TELEGRAM_BOT_TOKEN || config.telegram?.botToken || '').trim();
   const chatId = (process.env.TELEGRAM_CHAT_ID || config.telegram?.chatId || '').trim();
 
@@ -546,6 +626,37 @@ async function initTelegramBot() {
       await botInstance.startPolling();
       console.log('[Telegram] Polling mode activated (local development).');
     }
+
+    // Structured polling / webhook / network error diagnostics & exponential backoff retry
+    botInstance.on('polling_error', async (err) => {
+      const statusCode = err?.response?.statusCode || err?.code || '';
+      const msg = err?.message || String(err);
+      const is409 = String(statusCode) === '409' || /409|conflict/i.test(msg);
+
+      if (is409) {
+        console.error(`[Telegram Polling Error - 409 Conflict] Another instance is polling this bot token: ${msg}`);
+        try {
+          if (botInstance && botInstance.isPolling()) await botInstance.stopPolling();
+        } catch (_) {}
+        schedulePollingRetry('409 Conflict');
+      } else {
+        console.error(`[Telegram Polling Error] Code: ${statusCode || 'NET'} | Message: ${msg}`);
+        if (/EFATAL|ETIMEDOUT|ECONNRESET|ENOTFOUND|EAI_AGAIN/i.test(`${statusCode} ${msg}`)) {
+          try {
+            if (botInstance && botInstance.isPolling()) await botInstance.stopPolling();
+          } catch (_) {}
+          schedulePollingRetry(statusCode || msg);
+        }
+      }
+    });
+
+    botInstance.on('webhook_error', (err) => {
+      console.error(`[Telegram Webhook Error] ${err?.code || ''} ${err?.message || err}`);
+    });
+
+    botInstance.on('error', (err) => {
+      console.error(`[Telegram Client Error] ${err?.message || err}`);
+    });
 
     // Register Document Handler
     botInstance.on('message', async (msg) => {
@@ -607,6 +718,13 @@ async function initTelegramBot() {
  * Gracefully stops the Telegram bot
  */
 async function stopTelegramBot() {
+  isStopping = true;
+  if (pollingRetryTimer) {
+    clearTimeout(pollingRetryTimer);
+    pollingRetryTimer = null;
+  }
+  pollingRetryAttempt = 0;
+
   if (botInstance) {
     try {
       if (botInstance.isPolling()) {

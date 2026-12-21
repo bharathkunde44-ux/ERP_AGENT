@@ -31,11 +31,18 @@ function createWebhookApp() {
     res.status(200).send('OK');
   });
 
-  app.get('/health', (req, res) => {
+  app.get('/health', async (req, res) => {
+    const syncState = orchestrator.getSyncState();
+    const dbDiag = await db.getCycleDiagnosticsIfReady();
     res.status(200).json({
       status: 'ok',
       uptime: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),
+      isCycleRunning: syncState.isCycleRunning,
+      isStartupScanRunning: syncState.isStartupScanRunning,
+      last_cycle_started_at: dbDiag?.last_cycle_started_at ?? syncState.last_cycle_started_at ?? null,
+      last_cycle_finished_at: dbDiag?.last_cycle_finished_at ?? syncState.last_cycle_finished_at ?? null,
+      last_cycle_error: dbDiag?.last_cycle_error ?? syncState.last_cycle_error ?? null,
     });
   });
 
@@ -394,7 +401,8 @@ _Send any command or document anytime right here in this chat!_`;
 
   // Command: STATUS / DEADLINES
   if (lower === 'status' || lower === 'deadlines') {
-    await orchestrator.ensureDeadlinesSyncedOnColdStart({
+    const tipText = 'Reply "draft <subject>" to generate starter drafts.';
+    const syncRes = await orchestrator.ensureDeadlinesSyncedOnColdStart({
       onSyncStart: async () => {
         await notifier.sendWhatsAppMessage({
           textMessage: '⏳ Syncing latest deadlines from Sidus...',
@@ -403,9 +411,10 @@ _Send any command or document anytime right here in this chat!_`;
     });
 
     const pending = await db.getPendingDeadlines();
-    const report = notifier.buildDeadlinesStatusReport(pending, {
-      tipText: 'Reply "draft <subject>" to generate starter drafts.',
-    });
+    const report = syncRes && syncRes.error
+      ? notifier.buildSyncErrorStatusReport(syncRes.error, pending, { tipText })
+      : notifier.buildDeadlinesStatusReport(pending, { tipText });
+
     await notifier.sendWhatsAppMessage({ textMessage: report });
     return;
   }
@@ -446,6 +455,26 @@ _Send any command or document anytime right here in this chat!_`;
 
   // Command: SCAN / RUN
   if (lower === 'scan' || lower === 'run') {
+    const syncState = orchestrator.getSyncState();
+    if (syncState.isCycleRunning || syncState.isStartupScanRunning) {
+      await notifier.sendWhatsAppMessage({
+        textMessage:
+          '⏳ *Sidus scan already in progress...* Waiting for the active cycle to finish and will report its outcome here.',
+      });
+      const waitRes = await orchestrator.waitForActiveScan();
+      const pendingAfter = await db.getPendingDeadlines();
+      if (waitRes.error) {
+        await notifier.sendWhatsAppMessage({
+          textMessage: `⚠️ *Sidus scan timed out/failed:* ${waitRes.error}\n\n• Cached Active Deadlines: *${pendingAfter.length}*`,
+        });
+        return;
+      }
+      await notifier.sendWhatsAppMessage({
+        textMessage: `✅ *Sidus Cycle Complete!*\n\n• Active Deadlines: *${pendingAfter.length}*\n• Executed Actions: *${waitRes.executedActions?.length || 0}*\n• Watched Folder: \`${path.basename(config.paths.collegeAssignments)}\`\n• Status: *${waitRes.status || 'COMPLETED'}*`,
+      });
+      return;
+    }
+
     await notifier.sendWhatsAppMessage({
       textMessage: '🔄 *Starting live Sidus scrape & folder scan...*\nChecking portal deadlines, Google Drive shared folder, and local files.',
     });
@@ -457,19 +486,44 @@ _Send any command or document anytime right here in this chat!_`;
       console.warn('[WhatsApp Scan] Google Drive sync notice:', driveErr.message);
     }
 
-    const cycleResult = await orchestrator.runAgentCycle({ dryRun: false });
+    try {
+      const cycleResult = await orchestrator.runAgentCycle({ dryRun: false });
 
-    if (cycleResult.status === 'ALREADY_RUNNING') {
+      if (cycleResult.status === 'ALREADY_RUNNING') {
+        await notifier.sendWhatsAppMessage({
+          textMessage: '⏳ *Sidus scan already in progress...* Waiting for the active cycle to finish and will report its outcome here.',
+        });
+        const waitRes = await orchestrator.waitForActiveScan();
+        const pendingAfter = await db.getPendingDeadlines();
+        if (waitRes.error) {
+          await notifier.sendWhatsAppMessage({
+            textMessage: `⚠️ *Sidus scan timed out/failed:* ${waitRes.error}\n\n• Cached Active Deadlines: *${pendingAfter.length}*`,
+          });
+          return;
+        }
+        await notifier.sendWhatsAppMessage({
+          textMessage: `✅ *Sidus Cycle Complete!*\n\n• Active Deadlines: *${pendingAfter.length}*\n• Executed Actions: *${waitRes.executedActions?.length || 0}*\n• Watched Folder: \`${path.basename(config.paths.collegeAssignments)}\`\n• Status: *${waitRes.status || 'COMPLETED'}*`,
+        });
+        return;
+      }
+
+      const pendingAfter = await db.getPendingDeadlines();
+      if (cycleResult.error || cycleResult.scrapeError || cycleResult.status === 'FAILED') {
+        await notifier.sendWhatsAppMessage({
+          textMessage: `⚠️ *Sidus scan failed/timed out:* ${cycleResult.error || cycleResult.scrapeError}\n\n• Cached Active Deadlines: *${pendingAfter.length}*`,
+        });
+        return;
+      }
+
+      const actionCount = cycleResult.executedActions?.length || 0;
+      const summaryMsg = `✅ *Sidus Cycle Complete!*\n\n• Active Deadlines: *${pendingAfter.length}*\n• Executed Actions: *${actionCount}*\n• Watched Folder: \`${path.basename(config.paths.collegeAssignments)}\`\n• Status: *${cycleResult.status}*`;
+      await notifier.sendWhatsAppMessage({ textMessage: summaryMsg });
+    } catch (scanErr) {
+      const pendingAfter = await db.getPendingDeadlines();
       await notifier.sendWhatsAppMessage({
-        textMessage: '⏳ *Notice:* An automated cycle is already in progress. Please wait a moment.',
+        textMessage: `⚠️ *Sidus scan timed out/failed:* ${scanErr.message}\n\n• Cached Active Deadlines: *${pendingAfter.length}*`,
       });
-      return;
     }
-
-    const actionCount = cycleResult.executedActions?.length || 0;
-    const summaryMsg = `✅ *Sidus Cycle Complete!*\n\n• Executed Actions: *${actionCount}*\n• Watched Folder: \`${path.basename(config.paths.collegeAssignments)}\`\n• Status: *${cycleResult.status}*`;
-
-    await notifier.sendWhatsAppMessage({ textMessage: summaryMsg });
     return;
   }
 

@@ -546,6 +546,72 @@ async function markDriveFileProcessed(driveFileId, fileName) {
 }
 
 /**
+ * Generic SQLite system_state helpers for cycle diagnostics & persistent runtime state
+ */
+async function setSystemState(key, value) {
+  const db = await initDb();
+  const now = new Date().toISOString();
+  const valStr = value === null || value === undefined ? '' : String(value);
+
+  await db.run(
+    `INSERT INTO system_state (key, value, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET
+       value = excluded.value,
+       updated_at = excluded.updated_at`,
+    [key, valStr, now]
+  );
+
+  return valStr;
+}
+
+async function getSystemState(key) {
+  const db = await initDb();
+  const row = await db.get('SELECT value FROM system_state WHERE key = ?', [key]);
+  return row ? (row.value === '' ? null : row.value) : null;
+}
+
+async function setCycleDiagnostics({
+  lastCycleStartedAt,
+  lastCycleFinishedAt,
+  lastCycleError,
+} = {}) {
+  if (lastCycleStartedAt !== undefined) {
+    await setSystemState('last_cycle_started_at', lastCycleStartedAt || '');
+  }
+  if (lastCycleFinishedAt !== undefined) {
+    await setSystemState('last_cycle_finished_at', lastCycleFinishedAt || '');
+  }
+  if (lastCycleError !== undefined) {
+    await setSystemState('last_cycle_error', lastCycleError || '');
+  }
+}
+
+async function getCycleDiagnostics(dbRef = null) {
+  const db = dbRef || (await initDb());
+  const rows = await db.all(
+    "SELECT key, value FROM system_state WHERE key IN ('last_cycle_started_at', 'last_cycle_finished_at', 'last_cycle_error')"
+  );
+  const map = new Map((rows || []).map((r) => [r.key, r.value === '' ? null : r.value]));
+  return {
+    last_cycle_started_at: map.get('last_cycle_started_at') || null,
+    last_cycle_finished_at: map.get('last_cycle_finished_at') || null,
+    last_cycle_error: map.get('last_cycle_error') || null,
+  };
+}
+
+async function getCycleDiagnosticsIfReady() {
+  if (!dbInstance) {
+    return null;
+  }
+  try {
+    return await getCycleDiagnostics(dbInstance);
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
  * Stores the ISO timestamp of the latest authorized inbound WhatsApp message
  */
 async function setLastWhatsAppInboundAt(isoTimestamp = null) {
@@ -674,6 +740,11 @@ module.exports = {
   markDriveFileProcessed,
   setLastWhatsAppInboundAt,
   getLastWhatsAppInboundAt,
+  setSystemState,
+  getSystemState,
+  setCycleDiagnostics,
+  getCycleDiagnostics,
+  getCycleDiagnosticsIfReady,
   queueWhatsAppAlert,
   getPendingQueuedWhatsAppAlerts,
   markQueuedWhatsAppAlertSent,

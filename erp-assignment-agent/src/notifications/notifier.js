@@ -958,6 +958,18 @@ function buildDeadlinesStatusReport(pending = [], options = {}) {
 }
 
 /**
+ * Formats an explicit sync timeout/error message alongside any cached SQLite deadlines
+ */
+function buildSyncErrorStatusReport(errorMessage, pending = [], options = {}) {
+  const header = `⚠️ *Sidus sync timed out/failed:* ${errorMessage || 'Unknown error'}`;
+  if (Array.isArray(pending) && pending.length > 0) {
+    const cachedReport = buildDeadlinesStatusReport(pending, options);
+    return `${header}\n\nShowing *${pending.length}* cached deadline(s):\n\n${cachedReport}`;
+  }
+  return `${header}\n\nNo cached deadlines are currently stored in SQLite. Please try \`scan\` in a moment.`;
+}
+
+/**
  * Sends one-time urgent warning when a FILE UPLOAD deadline is due soon and no matching file exists.
  * Keyed in alerts_sent by (assignment_id, 'MISSING_FILE_WARNING') so it never repeats.
  */
@@ -1065,6 +1077,7 @@ module.exports = {
   notifyMissingFileWarning,
   getDeadlineMilestone,
   buildDeadlinesStatusReport,
+  buildSyncErrorStatusReport,
   formatIstShort,
   sendEmail,
   sendWhatsAppMessage,

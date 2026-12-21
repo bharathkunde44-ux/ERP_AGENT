@@ -48,7 +48,28 @@ function printBanner() {
 `);
 }
 
+let errorHandlersRegistered = false;
+
+/**
+ * Registers process-level diagnostic handlers for unhandled rejections & uncaught exceptions
+ */
+function setupGlobalErrorHandlers() {
+  if (errorHandlersRegistered) return;
+  errorHandlersRegistered = true;
+
+  process.on('unhandledRejection', (reason) => {
+    const rssMb = (process.memoryUsage().rss / (1024 * 1024)).toFixed(1);
+    console.error(`[Unhandled Rejection] [${new Date().toISOString()}] [RSS=${rssMb}MB]`, reason);
+  });
+
+  process.on('uncaughtException', (err) => {
+    const rssMb = (process.memoryUsage().rss / (1024 * 1024)).toFixed(1);
+    console.error(`[Uncaught Exception] [${new Date().toISOString()}] [RSS=${rssMb}MB]`, err);
+  });
+}
+
 async function main() {
+  setupGlobalErrorHandlers();
   printBanner();
 
   // Validate configuration warnings
@@ -129,7 +150,9 @@ async function main() {
 
   // Schedule recurring full scrape + Drive sync cycles (default every 30 min)
   const scheduledTask = cron.schedule(config.agent.cronSchedule, async () => {
-    console.log(`\n[Cron Trigger] Scheduled check fired at ${new Date().toLocaleTimeString()}...`);
+    console.log(
+      `\n[Cron Trigger] Scheduled check fired at ${new Date().toLocaleTimeString('en-US', { timeZone: 'Asia/Kolkata' })} IST...`
+    );
     try {
       await orchestrator.runAgentCycle({ dryRun: isDryRun });
       await driveSync.syncGoogleDriveFiles().catch((e) => console.warn('[System] Drive sync notice:', e.message));
@@ -276,4 +299,5 @@ if (require.main === module) {
 module.exports = {
   performSelfHealingScan,
   scheduleSelfHealingScanIfNeeded,
+  setupGlobalErrorHandlers,
 };
