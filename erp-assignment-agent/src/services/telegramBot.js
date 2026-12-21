@@ -19,7 +19,7 @@ const db = require('../db/database');
 const scanner = require('../scanner/folderScanner');
 const { matchAssignmentForFile } = require('../agent/assignmentMatcher');
 
-const { buildDeadlinesStatusReport, buildSyncErrorStatusReport } = require('../notifications/notifier');
+const { buildDeadlinesStatusReport, buildSyncErrorStatusReport, splitMessageIntoChunks } = require('../notifications/notifier');
 
 let botInstance = null;
 let isInitialized = false;
@@ -57,8 +57,8 @@ function getOrCreateOutboundBot() {
 }
 
 /**
- * Safely sends a text message to the owner's Telegram chat.
- * Falls back to plain text if Markdown parsing fails.
+ * Safely sends a text message (auto-chunked <= 3800 chars) to the owner's Telegram chat.
+ * Falls back to plain text per chunk if Markdown parsing fails.
  */
 async function sendTelegramMessage(text, options = {}) {
   const { bot, chatId } = getOrCreateOutboundBot();
@@ -67,21 +67,38 @@ async function sendTelegramMessage(text, options = {}) {
     return { success: false, skipped: true };
   }
 
-  try {
-    const msg = await bot.sendMessage(chatId, text, { parse_mode: 'Markdown', ...options });
-    return { success: true, messageId: msg.message_id };
-  } catch (err) {
-    // If Markdown parsing fails due to unescaped special characters, fall back to plain text
+  const chunks = splitMessageIntoChunks(text, 3800);
+  if (chunks.length === 0) {
+    return { success: false, skipped: true };
+  }
+
+  let lastMsgId = null;
+  let chunksSent = 0;
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunkText = chunks[i];
+    const chunkOptions = i === chunks.length - 1 ? options : {};
+
     try {
-      const fallbackOptions = { ...options };
-      delete fallbackOptions.parse_mode;
-      const msg = await bot.sendMessage(chatId, text, fallbackOptions);
-      return { success: true, messageId: msg.message_id };
-    } catch (fallbackErr) {
-      console.error(`[Telegram Error] Failed to send message: ${fallbackErr.message}`);
-      return { success: false, error: fallbackErr.message };
+      const msg = await bot.sendMessage(chatId, chunkText, { parse_mode: 'Markdown', ...chunkOptions });
+      lastMsgId = msg?.message_id ?? lastMsgId;
+      chunksSent++;
+    } catch (err) {
+      // If Markdown parsing fails due to unescaped special characters, fall back to plain text
+      try {
+        const fallbackOptions = { ...chunkOptions };
+        delete fallbackOptions.parse_mode;
+        const msg = await bot.sendMessage(chatId, chunkText, fallbackOptions);
+        lastMsgId = msg?.message_id ?? lastMsgId;
+        chunksSent++;
+      } catch (fallbackErr) {
+        console.error(`[Telegram Error] Failed to send message: ${fallbackErr.message}`);
+        return { success: false, error: fallbackErr.message, chunksSent };
+      }
     }
   }
+
+  return { success: true, messageId: lastMsgId, chunksSent };
 }
 
 /**
@@ -394,11 +411,20 @@ Display this command menu.`;
     return;
   }
 
-  // Command: STATUS
-  if (lower === '/status' || lower === 'status' || lower === 'deadlines') {
+  // Command: STATUS / STATUS ALL
+  if (
+    lower === '/status' ||
+    lower === 'status' ||
+    lower === 'deadlines' ||
+    lower === '/status all' ||
+    lower === 'status all' ||
+    lower === 'deadlines all'
+  ) {
     const orchestrator = require('../agent/orchestrator');
+    const showAll = /\ball\b/.test(lower);
     const tipText = 'Send /draft <subject> to generate starter drafts.';
     const syncRes = await orchestrator.ensureDeadlinesSyncedOnColdStart({
+      channel: 'telegram',
       onSyncStart: async () => {
         await sendTelegramMessage('⏳ Syncing latest deadlines from Sidus...');
       },
@@ -406,8 +432,8 @@ Display this command menu.`;
 
     const pending = await db.getPendingDeadlines();
     const report = syncRes && syncRes.error
-      ? buildSyncErrorStatusReport(syncRes.error, pending, { tipText })
-      : buildDeadlinesStatusReport(pending, { tipText });
+      ? buildSyncErrorStatusReport(syncRes.error, pending, { tipText, showAll })
+      : buildDeadlinesStatusReport(pending, { tipText, showAll });
 
     await sendTelegramMessage(report);
     return;

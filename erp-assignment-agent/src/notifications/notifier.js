@@ -159,7 +159,70 @@ async function sendEmail({ subject, htmlContent, textContent, attachments = [] }
 }
 
 const WHATSAPP_WINDOW_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MAX_CHUNK_LEN = 3800;
 let isFlushingWhatsAppQueue = false;
+
+/**
+ * Splits long outgoing chat messages into safe sequential chunks (<= maxLen, default 3800)
+ * on paragraph / newline boundaries, falling back to spaces or hard cuts only when a single
+ * line exceeds maxLen.
+ */
+function splitMessageIntoChunks(text, maxLen = DEFAULT_MAX_CHUNK_LEN) {
+  if (text === null || text === undefined) return [];
+  const str = String(text);
+  if (!str) return [];
+
+  const limit = Math.max(10, Number(maxLen) || DEFAULT_MAX_CHUNK_LEN);
+  if (str.length <= limit) {
+    return [str];
+  }
+
+  const headerReserve = limit > 60 ? 22 : 0;
+  const contentLimit = Math.max(10, limit - headerReserve);
+  const rawChunks = [];
+  let cursor = 0;
+
+  while (cursor < str.length) {
+    if (str.length - cursor <= contentLimit) {
+      const tail = str.slice(cursor).trim();
+      if (tail) rawChunks.push(tail);
+      break;
+    }
+
+    const slice = str.slice(cursor, cursor + contentLimit);
+    const doubleNl = slice.lastIndexOf('\n\n');
+    const singleNl = slice.lastIndexOf('\n');
+
+    let splitAt = -1;
+    if (doubleNl >= Math.floor(contentLimit * 0.5)) {
+      splitAt = doubleNl;
+    } else if (singleNl > 0) {
+      splitAt = singleNl;
+    } else {
+      splitAt = slice.lastIndexOf(' ');
+    }
+
+    if (splitAt <= 0) {
+      splitAt = contentLimit;
+    }
+
+    const chunk = str.slice(cursor, cursor + splitAt).trimEnd();
+    if (chunk.length > 0) {
+      rawChunks.push(chunk);
+    }
+
+    cursor += splitAt;
+    while (cursor < str.length && (str[cursor] === '\n' || str[cursor] === ' ')) {
+      cursor++;
+    }
+  }
+
+  if (rawChunks.length <= 1 || headerReserve === 0) {
+    return rawChunks;
+  }
+
+  return rawChunks.map((part, idx) => `_Part ${idx + 1}/${rawChunks.length}_\n${part}`);
+}
 
 /**
  * Checks whether the 24-hour WhatsApp customer service window is open.
@@ -188,17 +251,28 @@ async function markWhatsAppWindowClosedBy131047() {
 }
 
 /**
- * Sends a WhatsApp alert via Meta Cloud API (enforces 24h service window and queues when closed)
+ * Sends a WhatsApp alert via Meta Cloud API (enforces 24h service window, auto-chunks > 3800 chars,
+ * and supports skipQueue=true for ephemeral progress messages).
  */
 async function sendWhatsAppMessage({
   textMessage,
   assignmentId = null,
   alertType = null,
   bypassWindowCheck = false,
+  skipQueue = false,
 }) {
+  const chunks = splitMessageIntoChunks(textMessage, DEFAULT_MAX_CHUNK_LEN);
+  if (chunks.length === 0) {
+    return { success: false, skipped: true };
+  }
+
   if (!bypassWindowCheck) {
     const windowOpen = await isWhatsAppWindowOpen();
     if (!windowOpen) {
+      if (skipQueue) {
+        console.log('[WhatsApp] 24h window closed; skipping ephemeral message (skipQueue=true)');
+        return { success: false, skipped: true, queued: false };
+      }
       await db.queueWhatsAppAlert({
         assignmentId,
         alertType,
@@ -214,41 +288,54 @@ async function sendWhatsAppMessage({
     !config.whatsapp.phoneNumberId ||
     !config.whatsapp.recipientPhone
   ) {
-    console.log('\n[Simulated WhatsApp Alert]');
-    console.log(`To: ${config.whatsapp.recipientPhone || '(No phone configured)'}`);
-    console.log(`Message:\n${textMessage}\n`);
-    return { success: true, simulated: true };
+    for (const chunk of chunks) {
+      console.log('\n[Simulated WhatsApp Alert]');
+      console.log(`To: ${config.whatsapp.recipientPhone || '(No phone configured)'}`);
+      console.log(`Message:\n${chunk}\n`);
+    }
+    return { success: true, simulated: true, chunksSent: chunks.length };
   }
 
   const url = `https://graph.facebook.com/${config.whatsapp.apiVersion}/${config.whatsapp.phoneNumberId}/messages`;
   // Clean phone number (strip spaces, dashes, leading '+')
   const cleanPhone = config.whatsapp.recipientPhone.replace(/[^0-9]/g, '');
 
-  try {
-    const response = await axios.post(
-      url,
-      {
-        messaging_product: 'whatsapp',
-        recipient_type: 'individual',
-        to: cleanPhone,
-        type: 'text',
-        text: { preview_url: false, body: textMessage },
-      },
-      {
-        headers: {
-          Authorization: `Bearer ${config.whatsapp.apiToken}`,
-          'Content-Type': 'application/json',
-        },
-      }
-    );
+  let lastResponseData = null;
+  let sentChunks = 0;
 
-    console.log(`[WhatsApp Sent] ID: ${response.data.messages?.[0]?.id || 'OK'}`);
-    return { success: true, data: response.data };
+  try {
+    for (const chunk of chunks) {
+      const response = await axios.post(
+        url,
+        {
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: cleanPhone,
+          type: 'text',
+          text: { preview_url: false, body: chunk },
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${config.whatsapp.apiToken}`,
+            'Content-Type': 'application/json',
+          },
+        }
+      );
+      lastResponseData = response.data;
+      sentChunks++;
+      console.log(`[WhatsApp Sent] ID: ${response.data.messages?.[0]?.id || 'OK'}`);
+    }
+
+    return { success: true, data: lastResponseData, chunksSent: sentChunks };
   } catch (error) {
     const errCode = error.response?.data?.error?.code;
     const errMsg = error.response?.data?.error?.message || error.message;
     if (Number(errCode) === 131047) {
       await markWhatsAppWindowClosedBy131047();
+      if (skipQueue) {
+        console.warn('[WhatsApp] 24h window closed (131047); skipping ephemeral message (skipQueue=true)');
+        return { success: false, skipped: true, queued: false, errorCode: 131047, error: errMsg };
+      }
       await db.queueWhatsAppAlert({
         assignmentId,
         alertType,
@@ -258,7 +345,7 @@ async function sendWhatsAppMessage({
       return { success: false, queued: true, errorCode: 131047, error: errMsg };
     }
     console.error(`[WhatsApp Failed] Meta API Error: ${errMsg}`);
-    return { success: false, error: errMsg };
+    return { success: false, error: errMsg, chunksSent: sentChunks };
   }
 }
 
@@ -889,6 +976,7 @@ function formatIstShort(dateInput) {
  * Builds the formatted Sidus ERP deadlines status report for WhatsApp & Telegram.
  * Separates assessments whose opens_at is still in the future into UPCOMING (Not Yet Open)
  * so they never appear under CRITICAL (Due in < 24 Hours).
+ * Compact by default: summarizes multi-item unopened groups cleanly unless options.showAll is true.
  */
 function buildDeadlinesStatusReport(pending = [], options = {}) {
   if (!pending || pending.length === 0) {
@@ -896,9 +984,10 @@ function buildDeadlinesStatusReport(pending = [], options = {}) {
   }
 
   const nowMs = options.nowMs !== undefined ? options.nowMs : Date.now();
+  const showAll = Boolean(options.showAll);
   const urgent24 = [];
   const soon72 = [];
-  const notYetOpen = [];
+  const notYetOpenItems = [];
   const later = [];
 
   for (const d of pending) {
@@ -922,9 +1011,15 @@ function buildDeadlinesStatusReport(pending = [], options = {}) {
 
     if (isUnopened) {
       const opensLabel = formatIstShort(opensMs);
-      notYetOpen.push(
-        `• *[${cleanSubject}]* ${cleanTitle}\n  _${typeBadge}_ | Opens: *${opensLabel}* | Due: *${dueLabel}*`
-      );
+      notYetOpenItems.push({
+        cleanSubject,
+        cleanTitle,
+        typeBadge,
+        opensMs,
+        dueMs,
+        opensLabel,
+        dueLabel,
+      });
       continue;
     }
 
@@ -943,11 +1038,28 @@ function buildDeadlinesStatusReport(pending = [], options = {}) {
   if (soon72.length > 0) {
     report += `\n⚠️ *UPCOMING (Due in 1-3 Days):*\n${soon72.join('\n\n')}\n`;
   }
-  if (notYetOpen.length > 0) {
-    report += `\n⏳ *UPCOMING (Not Yet Open):*\n${notYetOpen.join('\n\n')}\n`;
+  if (notYetOpenItems.length > 0) {
+    if (showAll || notYetOpenItems.length <= 2) {
+      const detailLines = notYetOpenItems.map(
+        (it) => `• *[${it.cleanSubject}]* ${it.cleanTitle}\n  _${it.typeBadge}_ | Opens: *${it.opensLabel}* | Due: *${it.dueLabel}*`
+      );
+      report += `\n⏳ *UPCOMING (Not Yet Open):*\n${detailLines.join('\n\n')}\n`;
+    } else {
+      const grouped = new Map();
+      const sorted = [...notYetOpenItems].sort((a, b) => a.opensMs - b.opensMs);
+      for (const it of sorted) {
+        const entry = grouped.get(it.opensLabel) || { opensLabel: it.opensLabel, count: 0 };
+        entry.count++;
+        grouped.set(it.opensLabel, entry);
+      }
+      const summaryLines = Array.from(grouped.values()).map(
+        (g) => `• ⏳ *Not Yet Open:* *${g.count} item(s)* (opens *${g.opensLabel}*)`
+      );
+      report += `\n⏳ *UPCOMING (Not Yet Open):*\n${summaryLines.join('\n')}\n_Send "status all" to view all ${notYetOpenItems.length} unopened items._\n`;
+    }
   }
   if (later.length > 0) {
-    report += `\n📅 *FUTURE DEADLINES:*\n${later.join('\n\n')}\n`;
+    report += `\n📅 *OPEN / FUTURE DEADLINES:*\n${later.join('\n\n')}\n`;
   }
 
   if (options.tipText) {
@@ -1078,6 +1190,7 @@ module.exports = {
   getDeadlineMilestone,
   buildDeadlinesStatusReport,
   buildSyncErrorStatusReport,
+  splitMessageIntoChunks,
   formatIstShort,
   sendEmail,
   sendWhatsAppMessage,

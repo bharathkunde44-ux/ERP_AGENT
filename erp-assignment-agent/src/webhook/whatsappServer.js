@@ -352,6 +352,7 @@ _Send any command or document anytime right here in this chat!_`;
 
     await notifier.sendWhatsAppMessage({
       textMessage: `⏳ *Approving submission...*\nUploading \`${pending.file_name}\` for *${pending.title}* to Sidus portal. This takes ~30 seconds.`,
+      skipQueue: true,
     });
 
     try {
@@ -399,21 +400,29 @@ _Send any command or document anytime right here in this chat!_`;
     return;
   }
 
-  // Command: STATUS / DEADLINES
-  if (lower === 'status' || lower === 'deadlines') {
+  // Command: STATUS / DEADLINES / STATUS ALL
+  if (
+    lower === 'status' ||
+    lower === 'deadlines' ||
+    lower === 'status all' ||
+    lower === 'deadlines all'
+  ) {
+    const showAll = /\ball\b/.test(lower);
     const tipText = 'Reply "draft <subject>" to generate starter drafts.';
     const syncRes = await orchestrator.ensureDeadlinesSyncedOnColdStart({
+      channel: 'whatsapp',
       onSyncStart: async () => {
         await notifier.sendWhatsAppMessage({
           textMessage: '⏳ Syncing latest deadlines from Sidus...',
+          skipQueue: true,
         });
       },
     });
 
     const pending = await db.getPendingDeadlines();
     const report = syncRes && syncRes.error
-      ? notifier.buildSyncErrorStatusReport(syncRes.error, pending, { tipText })
-      : notifier.buildDeadlinesStatusReport(pending, { tipText });
+      ? notifier.buildSyncErrorStatusReport(syncRes.error, pending, { tipText, showAll })
+      : notifier.buildDeadlinesStatusReport(pending, { tipText, showAll });
 
     await notifier.sendWhatsAppMessage({ textMessage: report });
     return;
@@ -433,6 +442,7 @@ _Send any command or document anytime right here in this chat!_`;
     // Immediate acknowledgement
     await notifier.sendWhatsAppMessage({
       textMessage: `⏳ *Drafting "${subjectParam.toUpperCase()}" with Groq AI (${config.groq.model})...*\nThis takes ~5 seconds.`,
+      skipQueue: true,
     });
 
     const result = await drafter.generateAssignmentDraft(subjectParam);
@@ -460,6 +470,7 @@ _Send any command or document anytime right here in this chat!_`;
       await notifier.sendWhatsAppMessage({
         textMessage:
           '⏳ *Sidus scan already in progress...* Waiting for the active cycle to finish and will report its outcome here.',
+        skipQueue: true,
       });
       const waitRes = await orchestrator.waitForActiveScan();
       const pendingAfter = await db.getPendingDeadlines();
@@ -477,6 +488,7 @@ _Send any command or document anytime right here in this chat!_`;
 
     await notifier.sendWhatsAppMessage({
       textMessage: '🔄 *Starting live Sidus scrape & folder scan...*\nChecking portal deadlines, Google Drive shared folder, and local files.',
+      skipQueue: true,
     });
 
     // Check Google Drive shared folder for new files
@@ -492,6 +504,7 @@ _Send any command or document anytime right here in this chat!_`;
       if (cycleResult.status === 'ALREADY_RUNNING') {
         await notifier.sendWhatsAppMessage({
           textMessage: '⏳ *Sidus scan already in progress...* Waiting for the active cycle to finish and will report its outcome here.',
+          skipQueue: true,
         });
         const waitRes = await orchestrator.waitForActiveScan();
         const pendingAfter = await db.getPendingDeadlines();

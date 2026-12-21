@@ -393,6 +393,8 @@ const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 90000;
 let isCycleRunning = false;
 let activeCycleToken = 0;
 let activeScanPromise = null;
+let coldStartSyncPromise = null;
+let inFlightSyncNoticeChannels = new Set();
 let isStartupScanRunning = false;
 let startupScanPromise = null;
 let lastSyncedAt = null;
@@ -435,6 +437,7 @@ function setStartupScanState(running, promise = null) {
       activeScanPromise = promise;
     }
   } else {
+    inFlightSyncNoticeChannels.clear();
     if (startupScanPromise && activeScanPromise === startupScanPromise) {
       activeScanPromise = null;
     }
@@ -458,6 +461,8 @@ function resetSyncStateForTesting() {
   isStartupScanRunning = false;
   startupScanPromise = null;
   activeScanPromise = null;
+  coldStartSyncPromise = null;
+  inFlightSyncNoticeChannels.clear();
   activeCycleToken = 0;
   isCycleRunning = false;
   lastSyncedAt = null;
@@ -532,17 +537,19 @@ async function waitForActiveScan({ timeoutMs = null } = {}) {
  * Ensures deadlines are synced before serving a "status" request on a cold-start container.
  * Awaits any in-progress startup recovery scan / cycle with a bounded timeout (never starts a second overlap),
  * or runs an immediate scrape + alert evaluation if the database has 0 deadlines and no sync completed yet.
+ * Deduplicates in-flight "Syncing..." replies per channel so rapid Status calls don't emit repeated notices.
  */
 async function ensureDeadlinesSyncedOnColdStart({
   onSyncStart = null,
   dryRun = false,
   timeoutMs = null,
+  channel = 'default',
 } = {}) {
   const effectiveWaitMs = getEffectiveStatusWaitTimeoutMs(timeoutMs);
   await db.initDb();
   const allDeadlines = await db.getAllDeadlines();
   const hasAnyDeadlines = Array.isArray(allDeadlines) && allDeadlines.length > 0;
-  const sharedPromise = startupScanPromise || activeScanPromise;
+  const sharedPromise = startupScanPromise || activeScanPromise || coldStartSyncPromise;
   const needsSync =
     isStartupScanRunning ||
     isCycleRunning ||
@@ -553,18 +560,34 @@ async function ensureDeadlinesSyncedOnColdStart({
     return { synced: false, reason: 'ALREADY_SYNCED', lastSyncedAt, error: null };
   }
 
-  if (typeof onSyncStart === 'function') {
-    await onSyncStart();
+  // Deduplicate in-flight "Syncing..." notices per channel while the same sync is active
+  const channelKey = String(channel || 'default');
+  const shouldEmitSyncNotice =
+    typeof onSyncStart === 'function' && !inFlightSyncNoticeChannels.has(channelKey);
+  if (shouldEmitSyncNotice) {
+    inFlightSyncNoticeChannels.add(channelKey);
   }
 
-  try {
-    const targetPromise =
-      sharedPromise ||
+  // Ensure rapid concurrent cold-start callers share ONE single in-flight cycle promise
+  let ownsColdStartPromise = false;
+  let targetPromise = sharedPromise;
+  if (!targetPromise) {
+    ownsColdStartPromise = true;
+    targetPromise = Promise.resolve().then(() =>
       module.exports.runAgentCycle({
         dryRun,
         isInitialBoot: !hasAnyDeadlines,
         timeoutMs: effectiveWaitMs,
-      });
+      })
+    );
+    coldStartSyncPromise = targetPromise;
+    targetPromise.catch(() => {});
+  }
+
+  try {
+    if (shouldEmitSyncNotice) {
+      await onSyncStart();
+    }
 
     const result = await withTimeout(
       Promise.resolve(targetPromise),
@@ -613,6 +636,13 @@ async function ensureDeadlinesSyncedOnColdStart({
       error: errMsg,
       lastSyncedAt,
     };
+  } finally {
+    if (ownsColdStartPromise && coldStartSyncPromise === targetPromise) {
+      coldStartSyncPromise = null;
+    }
+    if (ownsColdStartPromise || (!isStartupScanRunning && !isCycleRunning && !coldStartSyncPromise)) {
+      inFlightSyncNoticeChannels.clear();
+    }
   }
 }
 
@@ -654,6 +684,7 @@ async function runAgentCycle(options = {}) {
     if (activeCycleToken === runToken) {
       isCycleRunning = false;
       activeScanPromise = null;
+      inFlightSyncNoticeChannels.clear();
     }
   };
 
