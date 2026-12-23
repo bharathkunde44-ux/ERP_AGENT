@@ -7,8 +7,14 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const axios = require('axios');
-const { createWebhookApp, handleWhatsAppCommand } = require('../src/webhook/whatsappServer');
-const { scheduleSelfHealingScanIfNeeded } = require('../src/index');
+const {
+  createWebhookApp,
+  handleWhatsAppCommand,
+  startWhatsAppWebhookServer,
+  stopWhatsAppWebhookServer,
+} = require('../src/webhook/whatsappServer');
+const { scheduleSelfHealingScanIfNeeded, createGracefulShutdown } = require('../src/index');
+const { startFolderWatcher, stopFolderWatcher } = require('../src/scanner/folderWatcher');
 const db = require('../src/db/database');
 const { config } = require('../src/config/env');
 const erp = require('../src/browser/erpAutomation');
@@ -376,7 +382,161 @@ async function runTests() {
     assert.ok(!whatsappOut[0].includes('6:29:'), 'Must NEVER display UTC 6:29 PM');
     console.log('✅ Test 6 Passed: 23:59:59+05:30 formatted strictly as 11:59:59 PM IST.\n');
 
-    console.log('🎉 All Health Endpoint, Self-Healing & Cold-Start Status Tests Passed!');
+    // ------------------------------------------------------------------
+    // Test 7: Consecutive 5-Minute Ticks Silence [Skip Future Opening] Spam (unless DEBUG_LOGS=true)
+    // ------------------------------------------------------------------
+    console.log('Test 7: Consecutive 5-minute milestone checks must NOT repeat [Skip Future Opening] logs...');
+    const origDebugLogs = process.env.DEBUG_LOGS;
+    delete process.env.DEBUG_LOGS;
+
+    const futureOpensIso = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString();
+    const futureDueIso = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString();
+    for (let u = 1; u <= 5; u++) {
+      await db.upsertDeadline({
+        assignmentId: `future_quiet_${u}`,
+        subject: `DS20${u} - Data Science`,
+        title: `Week 10 Task ${u} (QUIZ)`,
+        description: 'Type: QUIZ',
+        opensAt: futureOpensIso,
+        dueDate: futureDueIso,
+        portalUrl: 'https://www.sidus.net/modules/assessments/assessments',
+      });
+    }
+
+    const tickLogsDefault = [];
+    const origConsoleLog = console.log;
+    console.log = (...args) => {
+      tickLogsDefault.push(args.join(' '));
+      origConsoleLog.apply(console, args);
+    };
+    try {
+      await orchestrator.checkDeadlineMilestonesFromDb();
+      await orchestrator.checkDeadlineMilestonesFromDb();
+      await orchestrator.processDeterministicMissingFileWarnings({
+        deadlines: await db.getPendingDeadlines(),
+        candidateFiles: [],
+      });
+    } finally {
+      console.log = origConsoleLog;
+    }
+
+    const spamLinesDefault = tickLogsDefault.filter((l) => l.includes('Skip Future'));
+    assert.strictEqual(
+      spamLinesDefault.length,
+      0,
+      `Expected ZERO [Skip Future] log lines across consecutive 5-min ticks when DEBUG_LOGS!=true, got: ${JSON.stringify(spamLinesDefault)}`
+    );
+
+    // Confirm DEBUG_LOGS=true re-enables verbose skip logging when needed
+    process.env.DEBUG_LOGS = 'true';
+    const tickLogsDebug = [];
+    console.log = (...args) => {
+      tickLogsDebug.push(args.join(' '));
+      origConsoleLog.apply(console, args);
+    };
+    try {
+      await orchestrator.checkDeadlineMilestonesFromDb();
+    } finally {
+      console.log = origConsoleLog;
+      if (origDebugLogs === undefined) delete process.env.DEBUG_LOGS;
+      else process.env.DEBUG_LOGS = origDebugLogs;
+    }
+    assert.ok(
+      tickLogsDebug.some((l) => l.includes('[Skip Future Opening]')),
+      'DEBUG_LOGS=true must re-enable detailed [Skip Future Opening] diagnostics'
+    );
+    console.log('✅ Test 7 Passed: Unopened assessments stayed silent on consecutive 5-min checks (and verbose under DEBUG_LOGS=true).\n');
+
+    // ------------------------------------------------------------------
+    // Test 8: Single SIGTERM Cleanly Stops Folder Watcher, WhatsApp Webhook & Telegram Bot
+    // ------------------------------------------------------------------
+    console.log('Test 8: Single SIGTERM shuts down folder watcher, WhatsApp webhook & Telegram cleanly with logs...');
+    const tempWatchDir = path.join(__dirname, 'temp_watch_sigterm_test');
+    if (!fs.existsSync(tempWatchDir)) fs.mkdirSync(tempWatchDir, { recursive: true });
+
+    let stopPollingCalls = 0;
+    let deleteWebhookCalled = false;
+    let cron1Stopped = false;
+    let cron2Stopped = false;
+    let exitCodeCaptured = null;
+
+    telegramBot.setTelegramBotForTesting({
+      isPolling: () => true,
+      stopPolling: async () => {
+        stopPollingCalls++;
+      },
+      deleteWebHook: async () => {
+        deleteWebhookCalled = true;
+      },
+      removeAllListeners: () => {},
+    });
+
+    const shutdownLogs = [];
+    let shutdownDoneResolve = null;
+    const shutdownDonePromise = new Promise((resolve) => {
+      shutdownDoneResolve = resolve;
+    });
+
+    startFolderWatcher(tempWatchDir);
+    await startWhatsAppWebhookServer(3111);
+
+    const sigtermShutdown = createGracefulShutdown({
+      scheduledTask: { stop: () => { cron1Stopped = true; } },
+      milestoneWatcherTask: { stop: () => { cron2Stopped = true; } },
+      onExit: (code) => {
+        exitCodeCaptured = code;
+        shutdownDoneResolve();
+      },
+      deps: {
+        stopFolderWatcher,
+        stopWhatsAppWebhookServer,
+        stopTelegramBot: telegramBot.stopTelegramBot,
+        db: { closeDb: async () => {} },
+      },
+    });
+
+    console.log = (...args) => {
+      shutdownLogs.push(args.join(' '));
+      origConsoleLog.apply(console, args);
+    };
+
+    const sigListener = () => {
+      sigtermShutdown('SIGTERM');
+    };
+    process.on('SIGTERM', sigListener);
+
+    try {
+      process.emit('SIGTERM');
+      // Emit a rapid 2nd SIGTERM to verify idempotent single shutdown
+      process.emit('SIGTERM');
+      await shutdownDonePromise;
+    } finally {
+      process.removeListener('SIGTERM', sigListener);
+      console.log = origConsoleLog;
+      await stopWhatsAppWebhookServer().catch(() => {});
+      stopFolderWatcher();
+      telegramBot.setTelegramBotForTesting(null);
+      if (fs.existsSync(tempWatchDir)) {
+        fs.rmSync(tempWatchDir, { recursive: true, force: true });
+      }
+    }
+
+    assert.strictEqual(exitCodeCaptured, 0, 'Graceful shutdown must exit with code 0');
+    assert.strictEqual(cron1Stopped, true, 'Cron task 1 must stop');
+    assert.strictEqual(cron2Stopped, true, 'Cron task 2 must stop');
+    assert.strictEqual(stopPollingCalls, 1, 'Telegram polling must stop cleanly exactly once');
+    assert.strictEqual(deleteWebhookCalled, false, 'Shutdown MUST NOT delete remote Render webhook');
+    assert.ok(shutdownLogs.some((l) => l.includes('[Folder Watcher] Stopped.')), 'Must log [Folder Watcher] Stopped.');
+    assert.ok(shutdownLogs.some((l) => l.includes('[WhatsApp Webhook] Server stopped.')), 'Must log [WhatsApp Webhook] Server stopped.');
+    assert.ok(shutdownLogs.some((l) => l.includes('[Telegram Bot] Stopped.')), 'Must log [Telegram Bot] Stopped.');
+    assert.strictEqual(
+      shutdownLogs.filter((l) => l.includes('[Telegram Bot] Stopped.')).length,
+      1,
+      'Idempotent SIGTERM shutdown must run once'
+    );
+    console.log('✅ Test 8 Passed: Single SIGTERM cleanly stopped folder watcher, WhatsApp webhook & Telegram bot with exact logs.\n');
+
+    console.log('🎉 All Health Endpoint, Self-Healing, Cold-Start & SIGTERM Tests Passed!');
   } finally {
     axios.post = origAxiosPost;
     erp.scrapeDeadlines = origScrape;

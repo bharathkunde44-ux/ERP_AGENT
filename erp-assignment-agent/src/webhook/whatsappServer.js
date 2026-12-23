@@ -46,8 +46,8 @@ function createWebhookApp() {
     });
   });
 
-  // Telegram Webhook Endpoint (Zero-Conflict Render Mode)
-  app.post('/telegram-webhook', (req, res) => {
+  // Telegram Webhook Endpoints (Zero-Conflict Render Mode; wakes sleeping Render containers)
+  app.post(['/telegram/webhook', '/telegram-webhook'], (req, res) => {
     res.sendStatus(200);
     try {
       const bot = telegramBot.getTelegramBot();

@@ -84,7 +84,7 @@ async function runTests() {
 
     const webhookRes = await makeRequest({
       port: 3099,
-      path: '/telegram-webhook',
+      path: '/telegram/webhook',
       method: 'POST',
       body: {
         update_id: 12345,
@@ -95,8 +95,23 @@ async function runTests() {
         },
       },
     });
-    assert.strictEqual(webhookRes.status, 200, 'POST /telegram-webhook should return 200 OK');
-    console.log('✅ Test 3 Passed: /telegram-webhook accepts updates and responds 200 OK immediately.\n');
+    assert.strictEqual(webhookRes.status, 200, 'POST /telegram/webhook should return 200 OK');
+
+    const legacyWebhookRes = await makeRequest({
+      port: 3099,
+      path: '/telegram-webhook',
+      method: 'POST',
+      body: {
+        update_id: 12346,
+        message: {
+          message_id: 2,
+          chat: { id: 789123456 },
+          text: '/help',
+        },
+      },
+    });
+    assert.strictEqual(legacyWebhookRes.status, 200, 'POST /telegram-webhook should also return 200 OK');
+    console.log('✅ Test 3 Passed: /telegram/webhook & /telegram-webhook accept updates and respond 200 OK immediately.\n');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

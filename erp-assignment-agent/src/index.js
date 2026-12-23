@@ -170,27 +170,66 @@ async function main() {
     }
   });
 
-  // Graceful shutdown handling
-  const shutdown = async () => {
-    console.log('\n[System] Graceful shutdown requested...');
+  // Graceful shutdown handling (single idempotent handler across SIGINT / SIGTERM)
+  const shutdown = createGracefulShutdown({
+    getRecoveryTimer: () => recoveryTimer,
+    scheduledTask,
+    milestoneWatcherTask,
+    getMockServer: () => mockServerInstance,
+  });
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+/**
+ * Builds an idempotent graceful shutdown handler that cleanly stops cron jobs,
+ * folder watcher, WhatsApp Express server, Telegram bot listener, and SQLite DB.
+ */
+function createGracefulShutdown({
+  getRecoveryTimer = () => null,
+  scheduledTask = null,
+  milestoneWatcherTask = null,
+  getMockServer = () => null,
+  onExit = (code) => process.exit(code),
+  deps = {},
+} = {}) {
+  const stopFolder = deps.stopFolderWatcher || stopFolderWatcher;
+  const stopWhatsApp = deps.stopWhatsAppWebhookServer || stopWhatsAppWebhookServer;
+  const stopTelegram = deps.stopTelegramBot || telegramBot.stopTelegramBot;
+  const stopMock = deps.stopMockServer || stopMockServer;
+  const dbRef = deps.db || db;
+
+  let isShuttingDown = false;
+
+  return async function shutdown(signal = 'SIGTERM') {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+
+    console.log(`\n[System] Graceful shutdown requested (${signal})...`);
+    const recoveryTimer = typeof getRecoveryTimer === 'function' ? getRecoveryTimer() : null;
     if (recoveryTimer) {
       clearTimeout(recoveryTimer);
     }
-    scheduledTask.stop();
-    milestoneWatcherTask.stop();
-    stopFolderWatcher();
-    await stopWhatsAppWebhookServer();
-    await telegramBot.stopTelegramBot();
-    if (mockServerInstance) {
-      await stopMockServer();
-    }
-    await db.closeDb();
-    console.log('[System] Agent shut down cleanly. Goodbye!');
-    process.exit(0);
-  };
+    try {
+      if (scheduledTask && typeof scheduledTask.stop === 'function') scheduledTask.stop();
+    } catch (_) {}
+    try {
+      if (milestoneWatcherTask && typeof milestoneWatcherTask.stop === 'function') milestoneWatcherTask.stop();
+    } catch (_) {}
 
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+    stopFolder();
+    await stopWhatsApp();
+    await stopTelegram();
+    if (getMockServer && getMockServer()) {
+      await stopMock();
+    }
+    await dbRef.closeDb();
+    console.log('[System] Agent shut down cleanly. Goodbye!');
+    if (typeof onExit === 'function') {
+      onExit(0);
+    }
+  };
 }
 
 /**
@@ -299,4 +338,5 @@ module.exports = {
   performSelfHealingScan,
   scheduleSelfHealingScanIfNeeded,
   setupGlobalErrorHandlers,
+  createGracefulShutdown,
 };

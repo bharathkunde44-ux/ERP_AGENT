@@ -633,9 +633,9 @@ async function initTelegramBot() {
 
   try {
     if (renderUrl) {
-      // Zero-Conflict Render Mode: Webhook
+      // Zero-Conflict Render Mode: Webhook (/telegram/webhook wakes sleeping Render containers on message)
       botInstance = new TelegramBot(token, { polling: false });
-      const webhookUrl = `${renderUrl}/telegram-webhook`;
+      const webhookUrl = `${renderUrl}/telegram/webhook`;
       await botInstance.setWebHook(webhookUrl);
       console.log(`[Telegram] Webhook mode activated. Registered at: ${webhookUrl}`);
     } else {
@@ -736,7 +736,7 @@ async function initTelegramBot() {
 }
 
 /**
- * Gracefully stops the Telegram bot
+ * Gracefully stops the Telegram bot listener/polling without deleting remote Render webhooks.
  */
 async function stopTelegramBot() {
   isStopping = true;
@@ -748,13 +748,23 @@ async function stopTelegramBot() {
 
   if (botInstance) {
     try {
-      if (botInstance.isPolling()) {
-        await botInstance.stopPolling();
+      if (typeof botInstance.isPolling === 'function' && botInstance.isPolling()) {
+        await botInstance.stopPolling({ cancel: true });
         console.log('[Telegram] Polling stopped.');
+      }
+      if (typeof botInstance.removeAllListeners === 'function') {
+        botInstance.removeAllListeners();
       }
     } catch (err) {
       console.warn('[Telegram] Error stopping bot:', err.message);
+    } finally {
+      botInstance = null;
+      isInitialized = false;
+      console.log('[Telegram Bot] Stopped.');
     }
+  } else {
+    isInitialized = false;
+    console.log('[Telegram Bot] Stopped.');
   }
 }
 

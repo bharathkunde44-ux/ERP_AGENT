@@ -1602,6 +1602,22 @@ async function scrapeAssignments(customPageOrOptions = null, customUrlOrOptions 
       }
 
       console.log(`[Browser Scraper] Successfully scraped ${scrapedDeadlines.length} Ongoing assignment(s) from portal.`);
+      const nowScrapeMs = Date.now();
+      const futureUnopened = scrapedDeadlines.filter((d) => {
+        if (!d.opensAt) return false;
+        const openMs = new Date(d.opensAt).getTime();
+        return !Number.isNaN(openMs) && openMs > nowScrapeMs;
+      });
+      if (futureUnopened.length > 0) {
+        console.log(
+          `[Browser Scraper] Skipping ${futureUnopened.length} unopened future assessment(s) from active alerts until open.`
+        );
+        if (String(process.env.DEBUG_LOGS || '').trim().toLowerCase() === 'true') {
+          for (const fu of futureUnopened) {
+            console.log(`  [Skip Future Opening] [${fu.subject}] ${fu.title} opens at ${fu.opensAt}`);
+          }
+        }
+      }
       await db.recordAuditLog('SCRAPE_DEADLINES', { count: scrapedDeadlines.length, subjectsFailed });
       return scrapedDeadlines;
     };

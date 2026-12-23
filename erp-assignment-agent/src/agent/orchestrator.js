@@ -55,6 +55,10 @@ function logCycleSummary({ pendingCount, executedActions = [], assistantSummary 
   console.log('='.repeat(60) + '\n');
 }
 
+function isDebugLogsEnabled() {
+  return String(process.env.DEBUG_LOGS || '').trim().toLowerCase() === 'true';
+}
+
 /**
  * Helper: Returns true if an assessment has an opens_at timestamp that is still in the future
  */
@@ -75,7 +79,9 @@ async function checkAndNotifyDeadlineMilestones(deadlines, nowMs = Date.now()) {
 
   for (const asgt of deadlines) {
     if (isAssignmentOpensInFuture(asgt, nowMs)) {
-      console.log(`  [Skip Future Opening] [${asgt.subject}] ${asgt.title} opens at ${asgt.opens_at || asgt.opensAt}`);
+      if (isDebugLogsEnabled()) {
+        console.log(`  [Skip Future Opening] [${asgt.subject}] ${asgt.title} opens at ${asgt.opens_at || asgt.opensAt}`);
+      }
       continue;
     }
 
@@ -138,9 +144,11 @@ async function processDeterministicMissingFileWarnings({
     }
 
     if (isAssignmentOpensInFuture(asgt, nowMs)) {
-      console.log(
-        `  [Skip Future Missing-File Check] [${asgt.subject}] ${asgt.title} opens at ${asgt.opens_at || asgt.opensAt}`
-      );
+      if (isDebugLogsEnabled()) {
+        console.log(
+          `  [Skip Future Missing-File Check] [${asgt.subject}] ${asgt.title} opens at ${asgt.opens_at || asgt.opensAt}`
+        );
+      }
       continue;
     }
 
@@ -272,7 +280,9 @@ async function runHeuristicDecisionEngine({
 
     if (!isFileUpload) {
       if (isAssignmentOpensInFuture(asgt)) {
-        console.log(`  [Skip Future Opening] [${asgt.subject}] ${asgt.title} opens at ${asgt.opens_at || asgt.opensAt}`);
+        if (isDebugLogsEnabled()) {
+          console.log(`  [Skip Future Opening] [${asgt.subject}] ${asgt.title} opens at ${asgt.opens_at || asgt.opensAt}`);
+        }
         continue;
       }
       const milestone = notifier.getDeadlineMilestone(asgt.due_date);
